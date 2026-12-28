@@ -724,7 +724,7 @@ def test_overlapping_mutation_polls_commit_one_checkpoint(host, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "action,codes,expired,retry",
+    "action,error,expired,retry",
     [
         ("destroy", ("TransactionConflict", "None"), False, True),
         ("apply", ("ThrottlingError", "None"), False, True),
@@ -732,9 +732,14 @@ def test_overlapping_mutation_polls_commit_one_checkpoint(host, monkeypatch):
         ("apply", ("ThrottlingError", "ConditionalCheckFailed"), False, False),
         ("apply", ("ConditionalCheckFailed", "None"), False, False),
         ("apply", ("ThrottlingError", "None"), True, False),
+        ("apply", "ThrottlingException", False, True),
+        ("apply", "RequestLimitExceeded", False, True),
+        ("destroy", "ProvisionedThroughputExceededException", False, True),
+        ("apply", "ThrottlingException", True, False),
+        ("apply", "ConditionalCheckFailedException", False, False),
     ],
 )
-def test_checkpoint_transaction_cancellation(host, monkeypatch, action, codes, expired, retry):
+def test_checkpoint_transaction_error(host, monkeypatch, action, error, expired, retry):
     plan = "plan --destroy" if action == "destroy" else "plan"
     host.run(f"pulumi {plan} " + FOLDER)
     host.run(f"pulumi {action} " + FOLDER)
@@ -748,13 +753,14 @@ def test_checkpoint_transaction_cancellation(host, monkeypatch, action, codes, e
         host.now += original["deadline"] + 600 - int(workflow.time.time())
 
     def busy(*args):
-        raise ClientError(
-            {
+        if isinstance(error, str):
+            response = {"Error": {"Code": error}}
+        else:
+            response = {
                 "Error": {"Code": "TransactionCanceledException"},
-                "CancellationReasons": [{"Code": code} for code in codes],
-            },
-            "TransactWriteItems",
-        )
+                "CancellationReasons": [{"Code": code} for code in error],
+            }
+        raise ClientError(response, "TransactWriteItems")
 
     with monkeypatch.context() as patch:
         patch.setattr(Registry, "_put_pair", busy)

@@ -108,12 +108,18 @@ class Registry:
         row.update(write["Item"])
 
     def commit_mutation(self, target, folder):
-        """Commit both revisions together. Return False only for transient cancellation."""
+        """Commit both revisions together. Return False for a transient write failure."""
         try:
             self._put_pair(self._write(target), self._write(folder))
             return True
         except ClientError as exc:
-            if exc.response["Error"]["Code"] != "TransactionCanceledException":
+            code = exc.response["Error"]["Code"]
+            throttled = code in (
+                "ThrottlingException",
+                "RequestLimitExceeded",
+                "ProvisionedThroughputExceededException",
+            )
+            if not throttled and code != "TransactionCanceledException":
                 raise
             current = self.get(folder["pk"], folder["sk"])
             if not current or current.get("execution_id") != folder["execution_id"]:
@@ -124,7 +130,7 @@ class Registry:
             codes = {reason.get("Code") for reason in exc.response.get("CancellationReasons", [])}
             codes.discard("None")
             transient = {"TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"}
-            if current["status"] == "running" and codes and codes <= transient:
+            if current["status"] == "running" and (throttled or (codes and codes <= transient)):
                 return False
             raise
 
