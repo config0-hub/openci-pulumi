@@ -1,4 +1,4 @@
-"""Exercise the packaged stack bodies and order envelopes without loading Jiffy."""
+"""Exercise the packaged workflow bodies and order envelopes without loading Jiffy."""
 
 import ast
 import base64
@@ -13,11 +13,11 @@ import pytest
 import yaml
 
 EXAMPLE = yaml.safe_load(Path("examples/config0/config0.yaml").read_text())
-INPUTS = EXAMPLE["stacks"]["trial"]["arguments"]
+INPUTS = EXAMPLE["workflows"]["trial"]["arguments"]
 REMOVAL = EXAMPLE["destroy"]["arguments"]
 
 
-class Stack:
+class Workflow:
     def __init__(self, **values):
         vars(self).update(values)
         self.share_dir = "/var/tmp/share"
@@ -55,20 +55,21 @@ class Stack:
 
 def packaged_source(name):
     with ZipFile("dist/config0-assets.zip") as assets:
-        return assets.read(f"stacks/_config0_configs/{name}/_files/run.py")
+        return assets.read(f"workflows/_config0_configs/{name}/_files/run.py")
 
 
 def load(name):
-    namespace = {"newStack": lambda args: Stack(**args)}
+    namespace = {"newWorkflow": lambda args: Workflow(**args)}
     exec(compile(packaged_source(name), name, "exec"), namespace)
     return namespace["run"]
 
 
 @pytest.mark.parametrize("name", ["pulumi_sqs", "pulumi_sqs_destroy"])
-def test_packaged_stack_declarations(name):
-    """Jiffy's ordinary stack scanner reads declarations without executing helpers."""
+def test_packaged_workflow_declarations(name):
+    """Jiffy's ordinary workflow scanner reads declarations without executing helpers."""
     tree = ast.parse(packaged_source(name))
     (run,) = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "run"]
+    assert [arg.arg for arg in run.args.args] == ["workflowargs"]
     direct = {stmt.value for stmt in run.body if isinstance(stmt, ast.Expr)}
     calls = {}
     for call in ast.walk(tree):
@@ -76,18 +77,18 @@ def test_packaged_stack_declarations(name):
             continue
         verb = ast.unparse(call.func)
         if verb in {
-            "stack.parse.add_required",
-            "stack.parse.add_optional",
-            "stack.add_execgroup",
-            "stack.init_variables",
-            "stack.init_execgroups",
+            "workflow.parse.add_required",
+            "workflow.parse.add_optional",
+            "workflow.add_execgroup",
+            "workflow.init_variables",
+            "workflow.init_execgroups",
         }:
             assert call in direct, f"{verb} at line {call.lineno} must be a standalone call in run"
             calls.setdefault(verb, []).append(call)
 
-    (variables,) = calls["stack.init_variables"]
-    (groups,) = calls["stack.init_execgroups"]
-    (worker,) = calls["stack.add_execgroup"]
+    (variables,) = calls["workflow.init_variables"]
+    (groups,) = calls["workflow.init_execgroups"]
+    (worker,) = calls["workflow.add_execgroup"]
     assert worker.lineno < groups.lineno
     assert [ast.literal_eval(arg) for arg in worker.args] == [
         "config0-hub:::aws::openci-pulumi",
@@ -116,13 +117,14 @@ def test_packaged_stack_declarations(name):
             "choices": ["preview", "update", "drift", "destroy-preview"],
         }
         optional["answer_wait_seconds"] = {"types": "int"}
-    assert inputs("stack.parse.add_required") == required
-    assert inputs("stack.parse.add_optional") == optional
+    assert inputs("workflow.parse.add_required") == required
+    assert inputs("workflow.parse.add_optional") == optional
 
 
 def test_trial_run_budget_includes_approval():
-    trial = EXAMPLE["stacks"]["trial"]
-    orders = load("pulumi_sqs")(dict(INPUTS, pulumi_action="update"))
+    trial = EXAMPLE["workflows"]["trial"]
+    name = trial["workflow"].split("::")[-1]
+    orders = load(name)(dict(INPUTS, pulumi_action="update"))
     assert trial["run_timeout"] > sum(order["timeout"] for order in orders)
 
 
@@ -167,7 +169,7 @@ def test_no_bypass(action):
 
 def test_explicit_removal(monkeypatch):
     assert all(INPUTS[key] == value for key, value in REMOVAL.items())
-    name = EXAMPLE["destroy"]["stack_name"].split("::")[-1]
+    name = EXAMPLE["destroy"]["workflow_name"].split("::")[-1]
     destroy = load(name)
     monkeypatch.delenv("DESTROY", raising=False)
     with pytest.raises(ValueError):

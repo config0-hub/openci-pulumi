@@ -19,7 +19,7 @@ only has the inspected default binding, safe combined update is blocked there.
 The standalone commands can use separate operator-supplied sessions.
 
 The tenant must supply and test the following access. Treat the reviewed program,
-wheel, dependencies, stack code, source storage and marker writers as trusted.
+wheel, dependencies, workflow code, source storage and marker writers as trusted.
 
 | Scope | What to verify |
 | --- | --- |
@@ -56,17 +56,17 @@ Run `make build`. The two archives serve different purposes.
 execgroups/_config0_configs/openci-pulumi/
   _actions/30-exec_codebuild.yaml
   _chrootfiles/var/tmp/openci-pulumi/   (expanded source.zip)
-stacks/_config0_configs/pulumi_sqs/_files/run.py
-stacks/_config0_configs/pulumi_sqs_destroy/_files/run.py
+workflows/_config0_configs/pulumi_sqs/_files/run.py
+workflows/_config0_configs/pulumi_sqs_destroy/_files/run.py
 ```
 
 [Source templates](../examples/config0) share an order builder. Packaging inlines
 it into each self-contained `run.py`. Keep the literal input declarations,
 execgroup registration and initialization calls directly inside each `run`.
-Jiffy's ordinary stack scanner rejects these statements in module-level helpers,
+Jiffy's ordinary workflow scanner rejects these statements in module-level helpers,
 even if the helper is never called. The example assumes future publication under
 `config0-hub:::aws`. If another owner or repo hosts the assets, change the
-execgroup reference in `common.py` and both stack references in the
+execgroup reference in both workflow templates and both workflow references in the
 [example v2 config](../examples/config0/config0.yaml) before building.
 Keep the shared script reference `config0-hub:::aws::codebuild-srcfile`.
 Use the normal versioned asset scan and locks. A future authorized live story
@@ -76,15 +76,15 @@ Replace the bucket placeholder in **both** argument blocks. No such story was
 registered by this package.
 
 Use a dedicated Pulumi-only run definition. The example's `pulumi_action` controls
-the normal stack. All orders run serially and use the existing failure behavior.
+the normal workflow. All orders run serially and use the existing failure behavior.
 
 | Action | Orders and result |
 | --- | --- |
 | `preview` | A single CodeBuild inspection. Read the queue review in the order log |
-| `update` | Preview, `stack.add_interactive_order`, then `up`. Supply a positive `answer_wait_seconds`. The wait depends on all prior orders. Only approval releases the update. Failed preview, denial or expiry stops it |
+| `update` | Preview, `workflow.add_interactive_order`, then `up`. Supply a positive `answer_wait_seconds`. The wait depends on all prior orders. Only approval releases the update. Failed preview, denial or expiry stops it |
 | `drift` | Independent inspection. Read `clean` or `drift_detected` in the output. A failed read fails the order |
 | `destroy-preview` | Independent inspection with `METHOD=create`. Review it before requesting removal. A remove order would require zero remaining resources |
-| Explicit removal | The run definition's `destroy.stack_name` selects `pulumi_sqs_destroy` with `destroy.arguments`. The stack checks `DESTROY` and sets `METHOD=destroy` before building the remove order. Only this path invokes `destroy` |
+| Explicit removal | The run definition's `destroy.workflow_name` selects `pulumi_sqs_destroy` with `destroy.arguments`. The workflow checks `DESTROY` and sets `METHOD=destroy` before building the remove order. Only this path invokes `destroy` |
 
 Preview and the approved `up` compare the program with recorded state without
 refreshing it. A changed Purpose tag or an externally deleted queue can leave
@@ -92,7 +92,7 @@ the preview showing no changes, then fail verification after `up`. Use the
 independent `drift` order to compare AWS with state. It neither adopts nor
 repairs changes. Do not use an update order to repair drift.
 
-The interactive message points to the preceding log. The stack builds orders
+The interactive message points to the preceding log. The workflow builds orders
 before the preview runs, so it cannot interpolate the resulting diff. The
 generic create path records no Pulumi resource row. A custom destroy replaces
 the default removal path and could skip other tools' resources. Do not mix tools
@@ -102,11 +102,11 @@ destroy, scheduled drift or Terraform executor integration. The independent
 
 ## One engine submission
 
-1. The authored stack inserts the execgroup with JSON `env_vars`. The outer
+1. The authored workflow inserts the execgroup with JSON `env_vars`. The outer
    environment sets `APP_NAME=openci-pulumi`, `APP_DIR=var/tmp/openci-pulumi`,
    `AWS_DEFAULT_REGION`, `WORKING_DIR`, `CHROOTFILES_DEST_DIR` and
    `CODEBUILD_PARAMS_HASH`. The latter is
-   `stack.serialize({"env_vars": build, "build_env_vars": build}, json=False)`.
+   `workflow.serialize({"env_vars": build, "build_env_vars": build}, json=False)`.
    See [common.py](../examples/config0/common.py) for all paths and inputs.
    Each run and operation gets its own staging identity, stable through finalize.
    This is independent of the Pulumi stack identity.
@@ -128,7 +128,7 @@ destroy, scheduled drift or Terraform executor integration. The independent
    includes extraction, decryption, installation and the operation. Order timeout
    adds 600 seconds for provisioning. Keep it within the 3600-second session cap.
    The publisher's CodeBuild watch adds 720 seconds to the build budget.
-   The example sets `stacks.trial.run_timeout` to 4800 seconds. That covers
+   The example sets `workflows.trial.run_timeout` to 4800 seconds. That covers
    two 1800-second orders, a 600-second approval and 600 seconds of overhead.
    The run clock continues during approval. Adjust the run limit when increasing
    the build or approval timeouts.
@@ -186,15 +186,16 @@ by explicit removal. No order retries the mutation or clears a lock for you.
 
 ## Source map
 
-Checked against Jiffy `2f6195719c`, aws-execution-engine `2635b404` contract
-5.2 and OpenCI-CF main `688339e`. The CF wheel layout and split between
+The original checks used Jiffy `2f6195719c`, aws-execution-engine `2635b404`
+contract 5.2 and OpenCI-CF main `688339e`. The paths below use the new
+Config0 workflow names. The CF wheel layout and split between
 submission and terminal evidence carry over. Hosted orchestration is adapted
 separately. Change sets and the single-file publisher adapter are CF-specific.
 
 | Jiffy path below `src/` | Contract used |
 | --- | --- |
 | `authoring/aws/` | `openci-tf-addon-tofu` action, `openci_tf_install` staging, `draft_pr` wait, `openci_tf_destroy` guard |
-| `packages/config0_stack_runtime/config0_stack_runtime/{stack,orders}.py` | Interactive dependencies, METHOD role and retry defaults |
+| `packages/config0_workflow_runtime/config0_workflow_runtime/{workflow,orders}.py` | Interactive dependencies, METHOD role and retry defaults |
 | `packages/config0_publisher/config0_publisher/cloud/aws/{codebuild_srcfile_helper,xe_engine}.py` | Packaging, sealing, marker and output handling |
 | `packages/config0_cli/config0_cli/handlers/_resource_record.py` | Destroy count verification |
 | `services/aws/config0-saas-api/config0_saas_api/run_definition_lib/remove_run_definition.py` | Custom removal selection |

@@ -10,7 +10,7 @@ with ZipFile(wheel) as package, ZipFile(dist / "source.zip", "w", ZIP_DEFLATED) 
     for name in ("bootstrap.py", "requirements.txt", "run.sh", "sqs/Pulumi.yaml", "sqs/__main__.py"):
         source.writestr(name, package.read("openci_pulumi/" + name))
 
-# Config0 loads each stack as a single file. Generate self-contained assets without
+# Config0 loads each workflow as a single file. Generate self-contained assets without
 # making Jiffy install this wheel on its authoring host.
 examples = Path("examples/config0")
 group = "execgroups/_config0_configs/openci-pulumi"
@@ -25,4 +25,4 @@ with (
         assets.writestr(f"{group}/_chrootfiles/var/tmp/openci-pulumi/{name}", source.read(name))
     for name in ("pulumi_sqs", "pulumi_sqs_destroy"):
         script = common + "\n\n" + (examples / f"{name}.py").read_text()
-        assets.writestr(f"stacks/_config0_configs/{name}/_files/run.py", script)
+        assets.writestr(f"workflows/_config0_configs/{name}/_files/run.py", script)
