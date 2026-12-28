@@ -8,13 +8,54 @@ import sys
 import tempfile
 from importlib.metadata import version
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import boto3
 import yaml
 from botocore.exceptions import ClientError
 
 from .bootstrap import AWS, CLI
-from .results import QUEUE, Failure, drift_outcome, mutation, preview, require
+from .results import QUEUE, Failure, drift_outcome, failure_reason, mutation, preview, require
+
+
+def _matches_queue(resource, target):
+    outputs = resource.get("outputs")
+    if not isinstance(outputs, dict):
+        return False
+    region, account, name = target["region"], target["account"], target["queue"]
+    arn = outputs.get("arn")
+    if arn is not None:
+        parts = arn.split(":") if isinstance(arn, str) else []
+        return (
+            len(parts) == 6
+            and parts[0] == "arn"
+            and bool(parts[1])
+            and parts[2:] == ["sqs", region, account, name]
+        )
+
+    # CreateQueue can succeed before the provider can read the ARN. Only a
+    # recorded initialization failure can use the queue URL and region instead.
+    errors = resource.get("initErrors")
+    if not isinstance(errors, list) or not errors or not isinstance(resource["id"], str):
+        return False
+    try:
+        url = urlsplit(resource["id"])
+    except ValueError:
+        return False
+    host = url.hostname or ""
+    if host.startswith("sqs.") and host.endswith((".amazonaws.com", ".amazonaws.com.cn")):
+        if host.split(".")[1] != region:
+            return False
+    return (
+        outputs.get("region") == region
+        and outputs.get("name") in (None, name)
+        and url.scheme in ("https", "http")
+        and bool(host)
+        and url.username is None
+        and url.path == f"/{account}/{name}"
+        and not url.query
+        and not url.fragment
+    )
 
 
 class Pulumi:
@@ -48,8 +89,9 @@ class Pulumi:
             text=True,
         )
         if proc.returncode:
-            # Raw output can include environment, config and program diagnostics.
-            raise Failure(f"pulumi {args[0]} exited {proc.returncode}")
+            reason = failure_reason(proc.stderr, proc.stdout)
+            detail = f" ({reason})" if reason else ""
+            raise Failure(f"pulumi {args[0]} exited {proc.returncode}{detail}")
         return proc.stdout
 
     def state(self):
@@ -82,11 +124,7 @@ class Pulumi:
                 and resource["id"],
                 "Unexpected resource in trial stack",
             )
-            arn = resource["outputs"]["arn"].split(":")
-            require(
-                arn[2:] == ["sqs", self.target["region"], self.target["account"], self.target["queue"]],
-                "Queue in state does not match target",
-            )
+            require(_matches_queue(resource, self.target), "Queue in state does not match target")
             managed.append(resource)
         require(len(managed) <= 1, "Unexpected queues in trial stack")
         return managed

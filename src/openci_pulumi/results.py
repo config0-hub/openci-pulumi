@@ -24,6 +24,46 @@ def require(condition, message):
         raise Failure(message)
 
 
+def _diagnostics(stdout):
+    # Preview emits one document. Mutations emit one event per line. Resource
+    # snapshots can include old initErrors, so only inspect current diagnostics.
+    try:
+        document = json.loads(stdout)
+    except json.JSONDecodeError:
+        lines = stdout.splitlines()
+    else:
+        if isinstance(document, dict):
+            diagnostics = document.get("diagnostics")
+            if isinstance(diagnostics, list):
+                yield from diagnostics
+            yield document.get("diagnosticEvent")
+        return
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict):
+            yield event.get("diagnosticEvent")
+
+
+def failure_reason(stderr, stdout):
+    """Only fixed labels may leave the worker. Pulumi errors can contain secrets."""
+    if "the stack is currently locked" in stderr.lower():
+        return "stack locked"
+    if "no stack named" in stderr.lower():
+        return "stack not found"
+    denied = re.compile(r"\b(access ?denied(?:exception)?|not authorized to perform)\b", re.I)
+    if denied.search(stderr):
+        return "access denied"
+    for diagnostic in _diagnostics(stdout):
+        if isinstance(diagnostic, dict) and diagnostic.get("severity") == "error":
+            message = diagnostic.get("message")
+            if isinstance(message, str) and denied.search(message):
+                return "access denied"
+    return None
+
+
 def validate_counts(changes):
     require(
         isinstance(changes, dict)

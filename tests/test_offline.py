@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import boto3
@@ -23,7 +24,7 @@ BACKEND = "s3://pulumistate/trial?region=us-east-1&awssdk=v2"
 TARGET = ["--stack", "fixture", "--region", REGION, "--backend", BACKEND, "--account", ACCOUNT]
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def aws():
     app = DomainDispatcherApplication(create_backend_app)
     denied = set()
@@ -68,7 +69,10 @@ def report(output):
     return json.loads(line.removeprefix(MARKER))
 
 
-def test_installed_lifecycle(tmp_path, aws):
+@pytest.fixture(scope="module")
+def trial(tmp_path_factory, aws):
+    tmp_path = tmp_path_factory.mktemp("pulumi")
+
     endpoint, denied, requests = aws
     env = dict(
         PATH=f"{Path(sys.executable).parent}:/usr/local/bin:/usr/bin:/bin",
@@ -101,6 +105,14 @@ def test_installed_lifecycle(tmp_path, aws):
         for dest in (setup, job):
             source.extractall(dest)
     execute(["python3", "-I", "bootstrap.py"], setup, env)
+    return SimpleNamespace(
+        env=env, setup=setup, job=job, key=key, s3=s3, sqs=sqs, denied=denied, requests=requests
+    )
+
+
+def test_installed_lifecycle(trial):
+    setup, job, env, key = trial.setup, trial.job, trial.env, trial.key
+    denied, requests, s3, sqs = trial.denied, trial.requests, trial.s3, trial.sqs
     cli = ".runtime/bin/openci-pulumi"
     init = [cli, "run", "init", "--project-dir", "sqs", *TARGET, "--secrets-provider", key]
     assert report(execute(init, setup, env))["outcome"] == "initialized"
@@ -193,11 +205,15 @@ def test_installed_lifecycle(tmp_path, aws):
     assert run("drift")["outcome"] == "drift_detected"
     assert sqs.list_queue_tags(QueueUrl=url)["Tags"]["Purpose"] == "edited"
     denied.add("GetQueueAttributes")
-    assert "pulumi refresh exited" in run("drift", ok=False)
+    assert "access denied" in run("drift", ok=False)
     denied.clear()
     assert run("destroy-preview")["changes"]["delete"] > 0
     assert sqs.list_queues()["QueueUrls"] == [url]
     assert checkpoint() == state
+    # A normal preview/update uses recorded state. Neither repairs the edited tag.
+    assert set(run("preview")["changes"]) == {"same"}
+    assert "Queue Purpose tag not verified" in run("up", ok=False)
+    assert sqs.list_queue_tags(QueueUrl=url)["Tags"]["Purpose"] == "edited"
     removed = run("destroy")
     assert (removed["pre_count"], removed["post_count"], removed["absent"]) == (1, 0, True)
     assert not sqs.list_queues().get("QueueUrls")
@@ -205,3 +221,103 @@ def test_installed_lifecycle(tmp_path, aws):
     assert any(method == "PUT" and "/locks/" in path for method, path, _ in requests)
     assert any(method == "DELETE" and "/locks/" in path for method, path, _ in requests)
     assert any(action == "Decrypt" for _, _, action in requests)
+
+
+def operation(trial, stack, op, *, ok=True, region=REGION):
+    args = [
+        ".runtime/bin/openci-pulumi",
+        "run",
+        op,
+        "--project-dir",
+        "sqs",
+        "--stack",
+        stack,
+        "--region",
+        region,
+        "--backend",
+        BACKEND,
+        "--account",
+        ACCOUNT,
+    ]
+    if op == "init":
+        args.extend(["--secrets-provider", trial.key])
+    output = execute(args, trial.setup, trial.env, ok=ok)
+    assert "fixture denied" not in output and "private-host" not in output
+    if not ok:
+        assert MARKER not in output and "CONFIG0_DESTROY_" not in output
+        return output
+    return report(output)
+
+
+def test_lock_and_access_diagnostics(trial):
+    stack = "locked"
+    assert "stack not found" in operation(trial, stack, "preview", ok=False)
+    operation(trial, stack, "init")
+    lock = f"trial/.pulumi/locks/organization/openci-sqs/{stack}/busy.json"
+    body = json.dumps(
+        {
+            "pid": 1,
+            "username": "private-user",
+            "hostname": "private-host",
+            "timestamp": "2026-12-28T00:00:00Z",
+        }
+    ).encode()
+    trial.s3.put_object(Bucket="pulumistate", Key=lock, Body=body)
+    start = len(trial.requests)
+    try:
+        assert "stack locked" in operation(trial, stack, "up", ok=False)
+        assert trial.s3.get_object(Bucket="pulumistate", Key=lock)["Body"].read() == body
+        assert not any(action == "CreateQueue" for _, _, action in trial.requests[start:])
+    finally:
+        trial.s3.delete_object(Bucket="pulumistate", Key=lock)
+    trial.denied.add("CreateQueue")
+    try:
+        assert "access denied" in operation(trial, stack, "up", ok=False)
+    finally:
+        trial.denied.remove("CreateQueue")
+    assert sum(action == "CreateQueue" for _, _, action in trial.requests[start:]) == 1
+
+
+@pytest.mark.parametrize("finish_update", [False, True])
+def test_partial_queue_recovery(trial, finish_update):
+    stack = "partial-update" if finish_update else "partial-remove"
+    name = f"openci-pulumi-{stack}"
+    operation(trial, stack, "init")
+    assert operation(trial, stack, "preview")["changes"]["create"] > 0
+    start = len(trial.requests)
+    trial.denied.add("GetQueueAttributes")
+    try:
+        failure = operation(trial, stack, "up", ok=False)
+    finally:
+        trial.denied.remove("GetQueueAttributes")
+    url = trial.sqs.get_queue_url(QueueName=name)["QueueUrl"]
+
+    def checkpoint_queue():
+        state = trial.s3.get_object(
+            Bucket="pulumistate", Key=f"trial/.pulumi/stacks/openci-sqs/{stack}.json"
+        )
+        deployment = json.loads(state["Body"].read())["checkpoint"]["latest"]
+        (resource,) = [r for r in deployment["resources"] if r["type"] == "aws:sqs/queue:Queue"]
+        return resource
+
+    queue = checkpoint_queue()
+    assert queue["id"] == url and queue["initErrors"] and queue["outputs"]["arn"] is None
+    assert "access denied" in failure
+    assert "Queue in state" in operation(trial, stack, "destroy", region="us-west-2", ok=False)
+    assert not any(action == "DeleteQueue" for _, _, action in trial.requests[start:])
+    assert operation(trial, stack, "preview")["changes"]["update"] > 0
+    assert operation(trial, stack, "drift")["outcome"] in ("clean", "drift_detected")
+    assert checkpoint_queue() == queue
+    if finish_update:
+        applied = operation(trial, stack, "up")
+        assert applied["queue_url"] == url and applied["Purpose"] == "openci-pulumi-test"
+        completed = checkpoint_queue()
+        assert not completed.get("initErrors")
+        assert completed["outputs"]["arn"] == f"arn:aws:sqs:{REGION}:{ACCOUNT}:{name}"
+    assert operation(trial, stack, "destroy-preview")["changes"]["delete"] > 0
+    assert trial.sqs.get_queue_url(QueueName=name)["QueueUrl"] == url
+    removed = operation(trial, stack, "destroy")
+    assert (removed["pre_count"], removed["post_count"], removed["absent"]) == (1, 0, True)
+    assert url not in trial.sqs.list_queues().get("QueueUrls", [])
+    actions = [action for _, _, action in trial.requests[start:]]
+    assert actions.count("CreateQueue") == actions.count("DeleteQueue") == 1

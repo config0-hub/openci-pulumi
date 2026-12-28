@@ -26,7 +26,7 @@ wheel, dependencies, stack code, source storage and marker writers as trusted.
 | Every job | Target STS GetCallerIdentity, correct account and region, provider account checks, and availability of the pinned binaries and Python wheels |
 | Inspection | Queue reads including GetQueueUrl, GetQueueAttributes and ListQueueTags. Deny target mutations. Run preview, drift and destroy-preview this way |
 | Setup and backend | Dedicated S3 bucket prefix, bucket listing and object reads. Test writes, copies and deletes for initialization, checkpoints, history, backups and locks as needed. Verify KMS Encrypt at setup and Decrypt from a fresh build, including key policy |
-| Authorized changes | Queue reads plus CreateQueue, SetQueueAttributes, TagQueue, UntagQueue or DeleteQueue as appropriate. Verify state writes and lock release |
+| Authorized changes | GetQueueUrl, GetQueueAttributes and ListQueueTags plus CreateQueue, SetQueueAttributes, TagQueue, UntagQueue or DeleteQueue as appropriate. Verify state writes and lock release |
 | Engine | Existing publisher staging, SOPS age key in SSM, engine package access, CodeBuild startup and result writing. Leave the shared image and roles alone |
 
 These are access checks, not a deployable IAM policy. Trace the actual requests
@@ -85,6 +85,12 @@ the normal stack. All orders run serially and use the existing failure behavior.
 | `drift` | Independent inspection. Read `clean` or `drift_detected` in the output. A failed read fails the order |
 | `destroy-preview` | Independent inspection with `METHOD=create`. Review it before requesting removal. A remove order would require zero remaining resources |
 | Explicit removal | The run definition's `destroy.stack_name` selects `pulumi_sqs_destroy` with `destroy.arguments`. The stack checks `DESTROY` and sets `METHOD=destroy` before building the remove order. Only this path invokes `destroy` |
+
+Preview and the approved `up` compare the program with recorded state without
+refreshing it. A changed Purpose tag or an externally deleted queue can leave
+the preview showing no changes, then fail verification after `up`. Use the
+independent `drift` order to compare AWS with state. It neither adopts nor
+repairs changes. Do not use an update order to repair drift.
 
 The interactive message points to the preceding log. The stack builds orders
 before the preview runs, so it cannot interpolate the resulting diff. The
@@ -161,6 +167,21 @@ The generic publisher checks terminal status and forwards logs. It does not
 invoke this stricter package reader or compare all fields. If evidence is missing,
 contradictory or interrupted, withhold approval and inspect the original job,
 backend, locks and AWS. Never re-fire to find out what happened.
+
+The worker reports fixed labels for recognized Pulumi errors and suppresses
+the raw diagnostic. Use the [operator recovery steps](../README.md#recover-a-failed-operation)
+with the original order's backend, region, stack and project. For **stack locked**,
+check the other execution even if preview passed. Never cancel active work to
+unblock an order. For **stack not found**, check the original target before
+assuming initialization is needed.
+
+For **access denied**, check the failing role. A queue may already exist if
+the provider lost read access after creation. Restore the required reads and
+compare SQS with the exported state. With `initErrors` and a null ARN, the
+runner requires a matching account and queue in the recorded URL and a matching
+output region. Pending operations still block the run. Once reconciled, use
+the normal `update` sequence with fresh approval or `destroy-preview` followed
+by explicit removal. No order retries the mutation or clears a lock for you.
 
 ## Source map
 

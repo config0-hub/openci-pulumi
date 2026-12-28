@@ -68,8 +68,11 @@ def main(argv=None):
     except Exception as exc:
         # Do not repeat subprocess stderr, state, credentials, or arbitrary AWS error messages.
         reason = str(exc) if isinstance(exc, Failure) else type(exc).__name__
-        if isinstance(exc, ClientError):
-            reason = exc.response["Error"]["Code"]
+        if isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") in (
+            "AccessDenied",
+            "AccessDeniedException",
+        ):
+            reason = "access denied"
         print(
             f"{args.operation} {args.stack} failed: {reason}. Inspect state and AWS before retrying.",
             file=sys.stderr,

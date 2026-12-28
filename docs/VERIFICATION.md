@@ -35,6 +35,16 @@ Decrypt failed the preview. The order tests exercise the packaged stack code
 with a stand-in for `newStack` and simulate stop-on-denial and stop-on-failure.
 The engine result envelopes in the tests are fixtures.
 
+The recovery cases deny `GetQueueAttributes` after `CreateQueue`. Pulumi
+records the URL, region, initialization errors and a null ARN. After access
+returns, preview proposes an update. The tests exercise explicit removal
+from this partial state and, separately, completing the update before removal.
+Each scenario checks for one creation and one deletion. A wrong-region
+destroy fails before deletion. A simulated lock blocks an update and remains
+in place. A denied creation fails without a second request. The normal
+update test also checks that an externally edited tag stays edited and fails
+verification even after a no-change preview.
+
 The offline authoring tests inspect both packaged `run.py` members with Python's
 AST before exercising the order logic. They check the placement and literal
 values of declarations, initialization order, the worker binding and the

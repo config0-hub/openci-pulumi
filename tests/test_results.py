@@ -243,3 +243,115 @@ def test_state_rejects_foreign_or_pending_resources(tmp_path):
     pulumi.command.return_value = json.dumps({"version": 3, "deployment": deployment})
     with pytest.raises(Failure):
         pulumi.state()
+
+
+ARN = "arn:aws:sqs:us-east-1:123456789012:openci-pulumi-trial"
+
+
+def exported_queue(tmp_path, *, url=URL, arn=None, region="us-east-1", errors=("read failed",)):
+    target = dict(TARGET, backend="file:///fixture", account="123456789012", region="us-east-1")
+    pulumi = runner.Pulumi(tmp_path, target)
+    resource = {
+        "custom": True,
+        "type": results.QUEUE,
+        "id": url,
+        "initErrors": errors,
+        "outputs": {"region": region, "arn": arn},
+    }
+    deployment = {"manifest": {"version": "v3.225.1"}, "resources": [resource]}
+    pulumi.command = Mock(return_value=json.dumps({"version": 3, "deployment": deployment}))
+    return pulumi
+
+
+def test_partial_queue_identity(tmp_path):
+    assert exported_queue(tmp_path).state()[0]["id"] == URL
+    assert exported_queue(tmp_path, arn=ARN, errors=[]).state()[0]["id"] == URL
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"url": URL.replace("123456789012", "999999999999")},
+        {"url": URL.replace("us-east-1", "us-west-2")},
+        {"url": URL.replace("sqs.", "user@sqs.")},
+        {"url": URL + "-other"},
+        {"url": "not-a-url/123456789012/openci-pulumi-trial"},
+        {"url": "https://example.invalid/path?queue=/123456789012/openci-pulumi-trial"},
+        {"region": "us-west-2"},
+        {"region": None},
+        {"errors": []},
+        {"arn": ARN.replace("123456789012", "999999999999")},
+        {"arn": ARN.replace("us-east-1", "us-west-2")},
+        {"arn": ARN + "-other"},
+        {"arn": ARN.replace("arn:aws:", "arn::")},
+        {"arn": ""},
+    ],
+)
+def test_unproven_queue_identity_blocks_mutation(tmp_path, changes):
+    pulumi = exported_queue(tmp_path, **changes)
+    pulumi.select = Mock(side_effect=lambda _: pulumi.state())
+    sqs = Mock()
+    with pytest.raises(Failure, match="Queue in state"):
+        runner.operate(pulumi, sqs, None)
+    pulumi.command.assert_called_once_with("stack", "export", "--stack", "trial")
+    sqs.get_queue_url.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "stderr,stdout,reason",
+    [
+        ("the stack is currently locked by 1 lock(s). private-user@host", "", "stack locked"),
+        ("error: no stack named 'private-name' found", "", "stack not found"),
+        ("error: AccessDeniedException: private-key", "", "access denied"),
+        (
+            "",
+            '{"diagnosticEvent":{"severity":"error","message":"AccessDenied: private-role"}}',
+            "access denied",
+        ),
+        (
+            "",
+            '{"diagnostics":[{"severity":"error","message":"AccessDenied: private-role"}]}',
+            "access denied",
+        ),
+        ("other private-error", '{"old":{"initErrors":["AccessDenied"]}}', None),
+    ],
+)
+def test_safe_pulumi_failure(tmp_path, monkeypatch, stderr, stdout, reason):
+    run = Mock(return_value=Mock(returncode=255, stdout=stdout, stderr=stderr))
+    monkeypatch.setattr(runner.subprocess, "run", run)
+    pulumi = runner.Pulumi(tmp_path, dict(TARGET, backend="file:///fixture", region="us-east-1"))
+    with pytest.raises(Failure) as failed:
+        pulumi.command("up", "--yes", "--skip-preview", "--json")
+    assert str(failed.value) == "pulumi up exited 255" + (f" ({reason})" if reason else "")
+    run.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "code,reason", [("AccessDenied", "access denied"), ("private-code", "ClientError")]
+)
+def test_safe_aws_failure(monkeypatch, capsys, code, reason):
+    error = ClientError({"Error": {"Code": code, "Message": "private-message"}}, "GetQueueUrl")
+    run = Mock(side_effect=error)
+    monkeypatch.setattr(cli, "run", run)
+    assert (
+        cli.main(
+            [
+                "run",
+                "preview",
+                "--project-dir",
+                "sqs",
+                "--region",
+                "us-east-1",
+                "--account",
+                "123456789012",
+                "--stack",
+                "trial",
+                "--backend",
+                "s3://state/pulumi",
+            ]
+        )
+        == 1
+    )
+    output = capsys.readouterr()
+    assert reason in output.err and "private" not in output.err and not output.out
+    run.assert_called_once()

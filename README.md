@@ -70,8 +70,10 @@ SQS name with the prefix above. Choose a simple name such as `con-173`.
 
 ```bash
 cli=.runtime/bin/openci-pulumi
-target=(--account 570017720022 --region ap-northeast-1 --stack con-173
-        --backend 's3://replace-with-tenant-bucket/openci-pulumi?region=ap-northeast-1&awssdk=v2')
+stack=con-173
+region=ap-northeast-1
+backend='s3://replace-with-tenant-bucket/openci-pulumi?region=ap-northeast-1&awssdk=v2'
+target=(--account 570017720022 --region "$region" --stack "$stack" --backend "$backend")
 run_trial() { "$cli" run "$@" --project-dir sqs "${target[@]}"; }
 ```
 
@@ -97,6 +99,12 @@ run_trial() { "$cli" run "$@" --project-dir sqs "${target[@]}"; }
    requires zero managed resources and SQS reporting the named queue absent.
    The empty Pulumi stack, backend history and KMS key remain.
 
+**Preview and up use recorded state without a refresh.** A preview can show
+no changes even after someone edits the tag or deletes the queue in AWS.
+An update can then leave AWS unchanged and fail the URL or tag check. Use
+`drift` for a live comparison. Neither that check nor a normal update is a
+drift repair procedure.
+
 The mutation commands are direct operator actions. Standalone callers control
 authorization. Config0 uses its existing interactive order for updates. Neither
 path saves a plan or guarantees identical changes between preview and execution.
@@ -114,3 +122,40 @@ Keep backend URLs public and credential-free. For isolated local fixtures the
 CLI also accepts an absolute `file://` backend with `--secrets-provider passphrase`
 and `PULUMI_CONFIG_PASSPHRASE`. This changes only the state store. SQS and STS
 still require separate simulation to avoid real AWS.
+
+## Recover a failed operation
+
+Stop new mutations. Check the original job and confirm that no other operator
+or build is working on this stack. From the extracted directory, use the same
+Bash variables as above and a verified target session with backend access.
+Native commands bypass the runner's STS account check. Confirm the account
+independently first. Keep history and exported state private.
+
+```bash
+export PATH="$PWD/.runtime/bin:$PATH" PULUMI_HOME="$PWD/.runtime/home"
+export PULUMI_BACKEND_URL="$backend" PULUMI_FALLBACK_TO_STATE_SECRETS_MANAGER=true
+export AWS_REGION="$region" AWS_DEFAULT_REGION="$region" PULUMI_SKIP_UPDATE_CHECK=true
+pulumi -C sqs stack history --stack "$stack"
+umask 077
+inspection=$(mktemp -d)
+pulumi -C sqs stack export --stack "$stack" --file "$inspection/state.json"
+```
+
+Compare the deployment with SQS in that account and region. Check the queue
+URL, ARN and Purpose tag. A pending operation or an identity mismatch requires
+operator reconciliation before proceeding. Keep the checkpoint intact.
+
+* **Stack locked.** A preview may still succeed. Wait for active work to end.
+  Only if the lock is confirmed stale and cancellation is authorized, run
+  `pulumi -C sqs cancel --stack "$stack"` interactively in the same environment.
+  Cancellation can leave inconsistent state. Inspect state and AWS again.
+* **Access denied.** Verify session expiry, S3 and KMS access and the SQS
+  permissions of the failing role. In particular, creation can succeed before
+  `GetQueueAttributes` fails. Pulumi may record `initErrors` and a null ARN.
+  After fixing access, confirm the recorded ID is the queue URL for this
+  account and name, the output region matches and no operation is pending.
+  Review a fresh preview and obtain approval before completing the update, or
+  review a destroy preview and explicitly request removal. Do not create
+  another queue or initialize another stack.
+* **Stack not found.** Check the backend prefix, project, stack and credentials
+  against the original job. Reserve `init` for a genuinely new stack.
