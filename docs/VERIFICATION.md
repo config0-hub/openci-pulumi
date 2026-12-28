@@ -53,6 +53,39 @@ copy of Jiffy `2f6195719c` accepted both stacks through `introspect_stack`,
 discovered all nine archive members, parsed the source-file action and read
 the 4800-second run limit from the v2 example.
 
+## Hosted verification
+
+`make check` imports handlers in isolation from the extracted Lambda ZIP, checks
+the nested worker against the standalone artifact and checks wheel, source
+distribution, authored assets, examples, deployment files and exclusions.
+It runs Ruff, cfn-lint and the simulated controller tests against the installed
+package. The tests sign issue comments over the raw payload, emulate GitHub
+contents at the PR SHA, reviews and permissions, and drive fresh controller
+invocations in workflow order. They use Moto for the registry and engine
+buckets. Both the eight-field init request and the named Standard mutation
+request are checked. The harness submits every folder before supplying
+results. GitHub and the engine transports are simulated.
+
+The installed hosted test executes the decoded shell command from each
+generated job ZIP. It uses the packaged SOPS binary with loopback KMS,
+short-lived simulated STS sessions, two freshly initialized backend prefixes
+and the pinned real Pulumi toolchain. It checks the queue and parameter
+independently after each mutation. It also checks secret output exclusion,
+the report inventories, clean drift, an external tag change, fresh previews
+and reverse deletion with separate native lock paths. The recorded traffic
+includes S3 lock writes on preview-only refresh and destroy and the SSM
+provider's `DescribeParameters` read. The demo role confines inspection
+writes to lock objects and the test rejects writes elsewhere in state.
+
+Fault tests cover invalid signatures and callers, replay, fork and head
+changes, revoked gates or review, changed pipelines and programs, expired
+evidence, replaced state, interrupted grace, missing markers, partial reads,
+failed publication, lost terminal writes, ambiguous starts and lock ownership.
+The template tests inspect ingress authorization, Map concurrency, error
+handling and role separation. These tests don't emulate AWS IAM evaluation,
+API Gateway signature validation, real Step Functions scheduling or GitHub
+delivery. See [hosted prerequisites and recovery](HOSTED.md).
+
 ## Checks still open
 
 Only with separate authorization and coordination with CON-172, use tenant

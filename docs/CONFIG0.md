@@ -96,8 +96,9 @@ The interactive message points to the preceding log. The stack builds orders
 before the preview runs, so it cannot interpolate the resulting diff. The
 generic create path records no Pulumi resource row. A custom destroy replaces
 the default removal path and could skip other tools' resources. Do not mix tools
-here. Replay can skip generic execution. No Resources-page destroy, GitOps,
-PR automation, scheduled drift or Terraform executor integration is provided.
+here. Replay can skip generic execution. This authored path has no Resources-page
+destroy, scheduled drift or Terraform executor integration. The independent
+[hosted controller](HOSTED.md) handles PR commands and pipelines.
 
 ## One engine submission
 
@@ -187,8 +188,8 @@ by explicit removal. No order retries the mutation or clears a lock for you.
 
 Checked against Jiffy `2f6195719c`, aws-execution-engine `2635b404` contract
 5.2 and OpenCI-CF main `688339e`. The CF wheel layout and split between
-submission and terminal evidence carry over. Its hosted service, change sets,
-standalone submitter and single-file publisher adapter are CF-specific.
+submission and terminal evidence carry over. Hosted orchestration is adapted
+separately. Change sets and the single-file publisher adapter are CF-specific.
 
 | Jiffy path below `src/` | Contract used |
 | --- | --- |

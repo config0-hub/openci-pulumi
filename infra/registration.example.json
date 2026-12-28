@@ -1,0 +1,42 @@
+{
+  "trigger_id": "demo",
+  "repo": "my-org/infra",
+  "base": "main",
+  "github_token": "REPLACE",
+  "webhook_secret": "REPLACE",
+  "operators": ["ci-service"],
+  "require_approval": true,
+  "reviewers": ["reviewer"],
+  "callers": {
+    "arn:aws:iam::123456789012:role/config0-executor": ["plan", "report", "drift"]
+  },
+  "external_id": "REPLACE",
+  "account": "123456789012",
+  "region": "us-east-1",
+  "state_bucket": "replace-with-dedicated-state-bucket",
+  "roles": {
+    "preview": "arn:aws:iam::123456789012:role/pulumi-preview",
+    "execute": "arn:aws:iam::123456789012:role/pulumi-execute"
+  },
+  "enable_apply": false,
+  "targets": {
+    "examples/messages": {
+      "project": "openci-messages",
+      "stack": "inbox",
+      "prefix": "messages",
+      "timeout": 1200,
+      "review_types": ["aws:sqs/queue:Queue"],
+      "apply": false,
+      "destroy": false
+    },
+    "examples/settings": {
+      "project": "openci-settings",
+      "stack": "config",
+      "prefix": "settings",
+      "timeout": 1200,
+      "review_types": ["aws:ssm/parameter:Parameter"],
+      "apply": false,
+      "destroy": false
+    }
+  }
+}

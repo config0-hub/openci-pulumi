@@ -1,0 +1,105 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Target sessions for the two OpenCI-Pulumi demo stacks
+Parameters:
+  ControllerRoleArn: {Type: String}
+  ExternalId: {Type: String, NoEcho: true, MinLength: 16}
+  StateBucket: {Type: String}
+  StateKeyArn: {Type: String}
+  PreviewName: {Type: String, Default: pulumi-preview}
+  ExecuteName: {Type: String, Default: pulumi-execute}
+Resources:
+  Preview:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref PreviewName
+      Policies:
+        - PolicyName: CoordinatePreview
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:DeleteObject]
+                Resource: !Sub 'arn:aws:s3:::${StateBucket}/${!aws:PrincipalTag/PulumiPrefix}/.pulumi/locks/*'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !Ref ControllerRoleArn}
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+                aws:RequestTag/PulumiPrefix: [messages, settings]
+              ForAllValues:StringEquals:
+                aws:TagKeys: [PulumiPrefix]
+  Execute:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref ExecuteName
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !Ref ControllerRoleArn}
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+                aws:RequestTag/PulumiPrefix: [messages, settings]
+              ForAllValues:StringEquals:
+                aws:TagKeys: [PulumiPrefix]
+      Policies:
+        - PolicyName: Update
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:DeleteObject]
+                Resource: !Sub 'arn:aws:s3:::${StateBucket}/${!aws:PrincipalTag/PulumiPrefix}/.pulumi/*'
+              - Effect: Allow
+                Action: [sqs:CreateQueue, sqs:SetQueueAttributes, sqs:TagQueue, sqs:UntagQueue, sqs:DeleteQueue]
+                Resource: !Sub arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:openci-pulumi-messages
+                Condition:
+                  StringEquals: {aws:PrincipalTag/PulumiPrefix: messages}
+              - Effect: Allow
+                Action: [ssm:PutParameter, ssm:AddTagsToResource, ssm:RemoveTagsFromResource, ssm:DeleteParameter]
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/openci-pulumi/settings
+                Condition:
+                  StringEquals: {aws:PrincipalTag/PulumiPrefix: settings}
+  Shared:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: Inspect
+      Roles: [!Ref Preview, !Ref Execute]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [s3:GetBucketLocation, s3:ListBucket]
+            Resource: !Sub arn:aws:s3:::${StateBucket}
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub 'arn:aws:s3:::${StateBucket}/${!aws:PrincipalTag/PulumiPrefix}/.pulumi/*'
+          - Effect: Allow
+            Action: kms:Decrypt
+            Resource: !Ref StateKeyArn
+          - Effect: Allow
+            Action: [sqs:GetQueueUrl, sqs:GetQueueAttributes, sqs:ListQueueTags]
+            Resource: !Sub arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:openci-pulumi-messages
+            Condition:
+              StringEquals: {aws:PrincipalTag/PulumiPrefix: messages}
+          - Effect: Allow
+            Action: ssm:DescribeParameters
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:PrincipalTag/PulumiPrefix: settings
+                aws:RequestedRegion: !Ref AWS::Region
+          - Effect: Allow
+            Action: [ssm:GetParameter, ssm:GetParameters, ssm:ListTagsForResource]
+            Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/openci-pulumi/settings
+            Condition:
+              StringEquals: {aws:PrincipalTag/PulumiPrefix: settings}
+Outputs:
+  PreviewRoleArn: {Value: !GetAtt Preview.Arn}
+  ExecuteRoleArn: {Value: !GetAtt Execute.Arn}

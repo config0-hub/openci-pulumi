@@ -4,15 +4,12 @@ import json
 import os
 import subprocess
 import sys
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 from zipfile import ZipFile
 
 import boto3
 import pytest
-from moto.server import DomainDispatcherApplication, create_backend_app
-from werkzeug.serving import make_server
 
 from openci_pulumi.results import MARKER
 from tests.test_authoring import INPUTS, decode, load
@@ -22,31 +19,6 @@ ACCOUNT = "123456789012"
 REGION = "us-east-1"
 BACKEND = "s3://pulumistate/trial?region=us-east-1&awssdk=v2"
 TARGET = ["--stack", "fixture", "--region", REGION, "--backend", BACKEND, "--account", ACCOUNT]
-
-
-@pytest.fixture(scope="module")
-def aws():
-    app = DomainDispatcherApplication(create_backend_app)
-    denied = set()
-    requests = []
-
-    def dispatch(env, respond):
-        action = env.get("HTTP_X_AMZ_TARGET", "").split(".")[-1]
-        requests.append((env["REQUEST_METHOD"], env["PATH_INFO"], action))
-        if action in denied:
-            respond("403 Forbidden", [("Content-Type", "application/x-amz-json-1.0")])
-            return [b'{"__type":"AccessDenied","message":"fixture denied"}']
-        return app(env, respond)
-
-    server = make_server("127.0.0.1", 0, dispatch, threaded=True)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}", denied, requests
-    finally:
-        server.shutdown()
-        thread.join()
-        server.server_close()
 
 
 def execute(args, cwd, env, ok=True):
