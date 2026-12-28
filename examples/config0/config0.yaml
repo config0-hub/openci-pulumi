@@ -1,0 +1,19 @@
+# Package-side v2 example only. Initialize this dedicated stack once before use.
+stacks:
+  trial:
+    stack: config0-hub:::aws::pulumi_sqs
+    arguments:
+      aws_default_region: ap-northeast-1
+      pulumi_account: "570017720022"
+      pulumi_backend: "s3://replace-with-tenant-bucket/openci-pulumi?region=ap-northeast-1&awssdk=v2"
+      pulumi_stack: con-173
+      pulumi_action: preview
+      answer_wait_seconds: 600
+
+destroy:
+  stack_name: config0-hub:::aws::pulumi_sqs_destroy
+  arguments:
+    aws_default_region: ap-northeast-1
+    pulumi_account: "570017720022"
+    pulumi_backend: "s3://replace-with-tenant-bucket/openci-pulumi?region=ap-northeast-1&awssdk=v2"
+    pulumi_stack: con-173

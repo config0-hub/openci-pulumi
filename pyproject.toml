@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openci-pulumi"
+version = "0.1.0"
+description = "Pulumi SQS trial runner for standalone and Config0 CodeBuild jobs"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["boto3>=1.42,<2", "PyYAML>=6,<7"]
+
+[project.scripts]
+openci-pulumi = "openci_pulumi.cli:main"
+
+[tool.setuptools]
+packages = ["openci_pulumi", "openci_pulumi.sqs"]
+package-dir = {"" = "src"}
+
+[tool.setuptools.package-data]
+openci_pulumi = ["sqs/Pulumi.yaml", "sqs/__main__.py", "requirements.txt", "run.sh"]
+
+[tool.pytest.ini_options]
+markers = ["integration: installed source archive with real Pulumi and simulated AWS"]
+
+[tool.ruff]
+line-length = 105
+
+[tool.ruff.lint.per-file-ignores]
+"examples/config0/pulumi_sqs*.py" = ["F821"]

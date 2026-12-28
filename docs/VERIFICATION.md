@@ -1,0 +1,55 @@
+# Verification and handoff
+
+## Offline evidence
+
+`make ci` builds the wheel from the source distribution. Tests import the installed
+wheel. The lifecycle extracts the actual source zip twice, runs the launcher
+using the authored preview environment through the three srcfile shell steps,
+and exercises fresh projects against the same simulated S3 backend. No AWS or
+Pulumi Cloud login is needed. Tool versions are OpenCI-Pulumi 0.1.0, Python 3.13,
+Pulumi CLI and Python 3.225.1, AWS provider and Python 7.20.0, Moto 5.1.22.
+
+Observed on Linux x86_64 with `--non-interactive --stack fixture --json`:
+
+| Native command | Observed behavior and interpretation |
+| --- | --- |
+| `preview` | One document with `steps`, `duration` and `changeSummary`. Initial create included both the stack and the queue. A later unchanged preview reported two same and could omit the unchanged queue step |
+| `up --yes --skip-preview` | One JSON event per line. A completed non-preview `summaryEvent` had `maybeCorrupt=false` and `resourceChanges`. The normal stream ended in `cancelEvent`. A second update returned the same queue URL |
+| `refresh --preview-only` | Both clean and changed exited zero. The clean summary was `{"same":2}` even though steps said `refresh`. Changing Purpose yielded `{"same":1,"update":1}`. Denying GetQueueAttributes failed. The S3 checkpoint bytes and edited tag were unchanged |
+| `destroy --preview-only` | One preview document. Two deletes included the stack. The queue still existed |
+| `destroy --yes --skip-preview` | Mutation event stream. SQS no longer found the queue. The deployment no longer contained a managed resource |
+
+Using `up --yes --json` without skipping the preview produced a preview document
+followed by the event stream. The runner uses the event-only form after the
+separate review. It rejects a failed command, error event, corrupt or missing
+summary. On an empty deployment the pinned CLI can omit both steps and summary
+for refresh and destroy previews. That shape is accepted only with a duration
+and a separate empty inventory. The v3 stack export itself omits `resources`
+after removal. This inventory, excluding root and provider, supplies the count
+markers. Native change totals are unsuitable for that count.
+
+The simulator recorded KMS decryption and S3 lock writes and deletes. Without
+the explicit state secrets-manager fallback, the new working directory asked
+for a passphrase. With fallback it recovered the KMS configuration. A denied
+Decrypt failed the preview. The order tests exercise the packaged stack code
+with a stand-in for `newStack` and simulate stop-on-denial and stop-on-failure.
+The engine result envelopes in the tests are fixtures.
+
+## Checks still open
+
+Only with separate authorization and coordination with CON-172, use tenant
+`570017720022` in `ap-northeast-1`. Verify the [credential prerequisites](CONFIG0.md)
+first. No live story, deployment or cleanup is implied by the simulator.
+
+- [ ] Confirm approved inspection and mutation bindings, bucket isolation, locks,
+      actual KMS and SQS permissions, build image, download access and time budgets.
+- [ ] Scan the authored assets, validate the v2 scenario and run applicable Jiffy
+      task and feature checks in the platform change. Verify the real publisher,
+      SOPS, engine completion, log visibility and order dependencies.
+- [ ] Preview and deny. Check AWS for absence. Preview again and approve. Verify
+      one queue, URL and tag, then repeat preview from another build.
+- [ ] Verify clean drift, deliberately change the tag, observe drift without repair
+      and exercise a denied read. Check state independently.
+- [ ] Preview deletion, verify presence, explicitly remove, check both count lines,
+      zero managed resources and absence in AWS. Record the run IDs, exact artifact
+      and revisions, expected and observed results and remaining backend artifacts.
