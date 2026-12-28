@@ -103,6 +103,25 @@ class DataLoader(yaml.SafeLoader):
         return super().compose_node(parent, index)
 
 
+def load_yaml(filename, source):
+    # Explicit tags can raise Python constructor errors outside yaml.YAMLError.
+    try:
+        return yaml.load(source, DataLoader)
+    except (
+        yaml.YAMLError,
+        ValueError,
+        RecursionError,
+        KeyError,
+        IndexError,
+        AttributeError,
+        TypeError,
+        OverflowError,
+    ):
+        raise Failure(f"Invalid YAML in `{filename}`") from None
+    except Failure as exc:
+        raise Failure(f"{exc} in `{filename}`") from None
+
+
 class GitHub:
     def __init__(self, settings):
         self.settings = settings
@@ -187,20 +206,17 @@ class GitHub:
             source = self.file(sha, filename)
         except (Failure, ValueError, KeyError, TypeError, HTTPException, OSError):
             raise Failure(f"Cannot read pipeline `{filename}` at this commit") from None
-        # Invalid explicit !!bool, !!int and !!timestamp scalars can escape
-        # PyYAML's constructors as ordinary Python exceptions.
+        data = load_yaml(filename, source)
         try:
-            data = yaml.load(source, DataLoader)
             return pipeline_steps(data)
-        except (yaml.YAMLError, ValueError, RecursionError, KeyError, IndexError, AttributeError):
-            raise Failure(f"Invalid YAML in pipeline `{filename}`") from None
         except Failure as exc:
             raise Failure(f"Pipeline `{filename}` — {exc}") from None
 
     def config(self, sha, folder):
         binding = self.settings["targets"][folder]
         root = path(folder) + "/"
-        data = yaml.load(self.file(sha, root + ".openci_pulumi/config.yaml"), DataLoader)
+        config_path = root + ".openci_pulumi/config.yaml"
+        data = load_yaml(config_path, self.file(sha, config_path))
         require(isinstance(data, dict) and set(data) <= {"apply", "destroy"}, "Invalid gates")
         gates = {}
         for action in ("apply", "destroy"):
@@ -211,8 +227,9 @@ class GitHub:
             )
             gates[action] = block["allow"]
 
-        manifest = self.file(sha, root + "Pulumi.yaml")
-        project = yaml.load(manifest, DataLoader)
+        manifest_path = root + "Pulumi.yaml"
+        manifest = self.file(sha, manifest_path)
+        project = load_yaml(manifest_path, manifest)
         require(
             isinstance(project, dict)
             and set(project) <= {"name", "description", "runtime"}

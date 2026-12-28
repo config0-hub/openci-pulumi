@@ -183,7 +183,8 @@ malformed, the PR result names the pinned file and omits its contents.
 Before starting any read job, the controller validates every
 selected manifest and folder configuration at the pinned SHA and fetches the
 programs as data. A malformed folder blocks the whole batch before role
-assumption. Each submission rechecks its inputs against the recorded digest.
+assumption. YAML parse errors name the pinned file and omit its contents.
+Each submission rechecks its inputs against the recorded digest.
 Reads fan out together regardless of groups. A runtime failure fails the run
 while siblings can finish and show their own outcomes.
 Preview dependencies must already be available when the full preview starts.
@@ -376,6 +377,9 @@ external execution service is aws-execution-engine `2635b40` contract 5.2.
    A successful mutation commits the target checkpoint and folder result in
    one conditional transaction. Overlapping polls read the same result or
    continue polling the same execution while the transaction is in progress.
+   If DynamoDB throttles the write, the next scheduled Poll can retry the
+   checkpoint within the same polling deadline. A failed revision check
+   never triggers a retry. The engine job runs only once.
    The existing registry grants cover these [transactional writes](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html).
    A failed PR preview publication blocks authorization. For an executed
    mutation, inspect `notification_failed` and the terminal registry evidence.

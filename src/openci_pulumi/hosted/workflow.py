@@ -7,7 +7,6 @@ import time
 import uuid
 from http.client import HTTPException
 
-import yaml
 from botocore.exceptions import BotoCoreError, ClientError
 
 from ..results import Failure, require
@@ -41,8 +40,6 @@ def verify(git, run):
 def resolve(git, run, name):
     try:
         cfg = git.config(run["commit_hash"], name)
-    except yaml.YAMLError:
-        raise Failure(f"Invalid YAML in `{name}`") from None
     except Failure as exc:
         raise Failure(f"`{name}` {exc}") from None
     require(cfg["identity"] == run["identities"][name], "Target changed")
@@ -198,7 +195,11 @@ def poll(db, run, folder):
                 mutation_run_id=run["run_id"],
                 state_digest=evidence["state_digest"],
             )
-            return {"pending": not db.commit_mutation(target, row)}
+            committed = db.commit_mutation(target, row)
+            require(
+                committed or time.time() < transport.poll_deadline(row), "Checkpoint write timed out"
+            )
+            return {"pending": not committed}
     db.put(row)
     return {"pending": False}
 

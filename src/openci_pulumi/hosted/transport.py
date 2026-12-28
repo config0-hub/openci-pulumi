@@ -165,13 +165,17 @@ def dispatch(settings, job, timeout, before_send):
     return {}
 
 
+def poll_deadline(row):
+    return row["deadline"] + 600
+
+
 def collect(row):
     try:
         response = boto3.client("s3").get_object(
             Bucket=os.environ["DONE_BUCKET"], Key=f"{row['execution_id']}/done"
         )
     except ClientError as exc:
-        if exc.response["Error"]["Code"] in ("NoSuchKey", "404") and time.time() < row["deadline"] + 600:
+        if exc.response["Error"]["Code"] in ("NoSuchKey", "404") and time.time() < poll_deadline(row):
             return None
         raise
     require(

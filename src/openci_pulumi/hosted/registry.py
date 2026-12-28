@@ -108,7 +108,7 @@ class Registry:
         row.update(write["Item"])
 
     def commit_mutation(self, target, folder):
-        """Commit both revisions together. Return False while another poll is writing."""
+        """Commit both revisions together. Return False only for transient cancellation."""
         try:
             self._put_pair(self._write(target), self._write(folder))
             return True
@@ -120,10 +120,11 @@ class Registry:
                 raise
             if current["status"] == "succeeded" and current["state_digest"] == folder["state_digest"]:
                 return True
-            reasons = exc.response.get("CancellationReasons", [])
-            if current["status"] == "running" and any(
-                reason.get("Code") == "TransactionConflict" for reason in reasons
-            ):
+            # A throttle on one item must never mask a failed condition on the other.
+            codes = {reason.get("Code") for reason in exc.response.get("CancellationReasons", [])}
+            codes.discard("None")
+            transient = {"TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"}
+            if current["status"] == "running" and codes and codes <= transient:
                 return False
             raise
 

@@ -723,32 +723,56 @@ def test_overlapping_mutation_polls_commit_one_checkpoint(host, monkeypatch):
     host.run("pulumi apply pipeline demo step 2")
 
 
-def test_in_flight_transaction_keeps_polling_same_destroy(host, monkeypatch):
-    host.run("pulumi plan --destroy " + FOLDER)
-    host.run("pulumi destroy " + FOLDER)
-    host.run_id = host.accept(host.hook("pulumi destroy confirm " + host.token()))["run_id"]
+@pytest.mark.parametrize(
+    "action,codes,expired,retry",
+    [
+        ("destroy", ("TransactionConflict", "None"), False, True),
+        ("apply", ("ThrottlingError", "None"), False, True),
+        ("destroy", ("None", "ProvisionedThroughputExceeded"), False, True),
+        ("apply", ("ThrottlingError", "ConditionalCheckFailed"), False, False),
+        ("apply", ("ConditionalCheckFailed", "None"), False, False),
+        ("apply", ("ThrottlingError", "None"), True, False),
+    ],
+)
+def test_checkpoint_transaction_cancellation(host, monkeypatch, action, codes, expired, retry):
+    plan = "plan --destroy" if action == "destroy" else "plan"
+    host.run(f"pulumi {plan} " + FOLDER)
+    host.run(f"pulumi {action} " + FOLDER)
+    host.run_id = host.accept(host.hook(f"pulumi {action} confirm " + host.token()))["run_id"]
     host.now += host.step("prepare")["wait"]
     host.step("submit", folder=FOLDER)
     host.engine(host.requests[-1])
+    key = ("run#" + host.run_id, folder_key(FOLDER))
+    original = host.db.get(*key)
+    if expired:
+        host.now += original["deadline"] + 600 - int(workflow.time.time())
 
     def busy(*args):
         raise ClientError(
             {
                 "Error": {"Code": "TransactionCanceledException"},
-                "CancellationReasons": [{"Code": "TransactionConflict"}, {"Code": "None"}],
+                "CancellationReasons": [{"Code": code} for code in codes],
             },
             "TransactWriteItems",
         )
 
     with monkeypatch.context() as patch:
         patch.setattr(Registry, "_put_pair", busy)
-        assert host.step("poll", folder=FOLDER) == {"pending": True}
-    assert host.db.get("run#" + host.run_id, folder_key(FOLDER))["status"] == "running"
-    assert host.step("poll", folder=FOLDER) == {"pending": False}
+        assert host.step("poll", folder=FOLDER) == {"pending": retry}
+    if retry:
+        assert host.db.get(*key) == original
+        assert host.db.get("stack#" + IDENTITY)["owner"] == host.run_id
+        host.now += 60
+        assert host.step("poll", folder=FOLDER) == {"pending": False}
     host.step("finish")
     target = host.db.get("stack#" + IDENTITY)
-    assert target["deleted"] and "owner" not in target
-    assert len(host.requests) == 2 and host.mutations == [(IDENTITY, "destroy")]
+    if retry:
+        assert host.db.get(*key)["status"] == "succeeded"
+        assert target["deleted"] == (action == "destroy") and "owner" not in target
+    else:
+        assert host.db.get(*key)["status"] == "infrastructure_error"
+        assert target["owner"] == host.run_id
+    assert len(host.requests) == 2 and host.mutations == [(IDENTITY, action)]
 
 
 class TemplateLoader(yaml.SafeLoader):
@@ -854,9 +878,7 @@ def test_template_routes_workflow_failures_and_roles():
         "steps: [null]",
         "steps: [{parallel: [3]}]",
         "steps: [{folder: [private-value]}]",
-        "steps: [{folder: !!bool bad}]",
-        "steps: [{folder: !!int ''}]",
-        "steps: [{folder: !!timestamp bad}]",
+        "!!merge []: 1",
     ],
 )
 def test_pipeline_errors_are_named_and_safe(host, source, monkeypatch):
@@ -873,6 +895,35 @@ def test_pipeline_errors_are_named_and_safe(host, source, monkeypatch):
     assert "!!" not in run["reason"] and "bad" not in run["reason"]
     assert run["reason"] in host.comments[-1]
     assert "private-value" not in str([host.comments, run])
+    assert not host.assumes and not host.requests and not host.db.get("stack#" + IDENTITY)
+
+
+@pytest.mark.parametrize(
+    "filename,template",
+    [
+        (".openci_pulumi/pipelines/demo.yaml", "steps: [{folder: %s}]"),
+        (OTHER + "/.openci_pulumi/config.yaml", "apply: %s"),
+        (OTHER + "/Pulumi.yaml", "name: %s"),
+    ],
+)
+@pytest.mark.parametrize(
+    "tag",
+    [
+        "!!bool bad",
+        "!!int ''",
+        "!!timestamp bad",
+        "!!timestamp {=: private-value}",
+        pytest.param("!!float '" + ":".join(["1"] * 180) + "'", id="float-overflow"),
+    ],
+)
+def test_invalid_yaml_tag_names_pinned_file_only(host, filename, template, tag):
+    host.overrides[filename] = template % tag
+    run = host.run("pulumi plan pipeline demo", "failed")
+    assert run["failure_stage"] == "prepare"
+    assert filename in run["reason"] and run["reason"] in host.comments[-1]
+    assert "bad" not in run["reason"]
+    for value in ("!!", "private-value", "1:1:1"):
+        assert value not in str([host.comments, run])
     assert not host.assumes and not host.requests and not host.db.get("stack#" + IDENTITY)
 
 
