@@ -31,8 +31,8 @@ markers. Native change totals are unsuitable for that count.
 The simulator recorded KMS decryption and S3 lock writes and deletes. Without
 the explicit state secrets-manager fallback, the new working directory asked
 for a passphrase. With fallback it recovered the KMS configuration. A denied
-Decrypt failed the preview. The order tests exercise the packaged stack code
-with a stand-in for `newStack` and simulate stop-on-denial and stop-on-failure.
+Decrypt failed the preview. The order tests exercise the packaged workflow code
+with a stand-in for `newWorkflow` and simulate stop-on-denial and stop-on-failure.
 The engine result envelopes in the tests are fixtures.
 
 The recovery cases deny `GetQueueAttributes` after `CreateQueue`. Pulumi
