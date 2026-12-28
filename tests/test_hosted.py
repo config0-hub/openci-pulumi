@@ -1,6 +1,7 @@
 """PR workflow tests with signed comments, Moto and a fake engine."""
 
 import base64
+import json
 from decimal import Decimal
 from pathlib import Path
 
@@ -564,6 +565,55 @@ def test_pipeline_preflight_rejects_entire_selection(host, action, path, invalid
 
 
 @pytest.mark.parametrize(
+    "comments",
+    [
+        {"Pulumi.yaml": "x" * 30000, "__main__.py": "x" * 91000},
+        {"__main__.py": "é" * 20500},
+    ],
+    ids=["combined-files", "escaped-unicode"],
+)
+def test_oversized_second_job_stops_pipeline_before_locks(host, comments):
+    for filename, comment in comments.items():
+        path = f"{OTHER}/{filename}"
+        host.overrides[path] = f"#{comment}\n" + Path(path).read_text()
+        assert len(host.overrides[path].encode()) < 100000
+    run = host.run("pulumi plan pipeline demo", "failed")
+    assert run["failure_stage"] == "prepare"
+    assert OTHER in run["reason"] and "Job too large" in run["reason"]
+    assert not host.assumes and not host.requests and not host.keys
+    assert not host.db.get("stack#" + IDENTITY)
+    assert not host.db.get("stack#pulumistate/settings")
+
+
+def test_preflight_matches_actual_serialized_boundary(host):
+    # Measure the real job handed to SOPS, including the assumed-role ARN.
+    command = "pulumi plan " + OTHER
+    host.run(command)
+    (original,) = host.keys.values()
+    padding = 119999 - len(original["OPENCI_PULUMI_JOB"])
+    for filename, size in (("Pulumi.yaml", 30000), ("__main__.py", padding - 30000)):
+        path = f"{OTHER}/{filename}"
+        host.overrides[path] = "#" + "x" * (size - 3) + "\n" + Path(path).read_text()
+    host.run(command)
+    data = list(host.keys.values())[-1]["OPENCI_PULUMI_JOB"]
+    assert len(data) == 119999
+    target = host.db.get("stack#pulumistate/settings")
+
+    # An update also carries the expected state digest and uses the execute role.
+    intent = host.run("pulumi apply " + OTHER, "failed")
+    assert "Job too large" in intent["reason"]
+    host.overrides[OTHER + "/__main__.py"] += "x"
+    assert "Job too large" in host.run(command, "failed")["reason"]
+    assert host.db.get("stack#pulumistate/settings") == target
+    assert len(host.assumes) == len(host.requests) == 2
+
+    job = json.loads(data)
+    job["files"]["__main__.py"] += "x"
+    with pytest.raises(Failure, match="Job too large"):
+        transport.package(job, {})
+
+
+@pytest.mark.parametrize(
     "path,changed",
     [
         ("__main__.py", "print('different source')"),
@@ -673,8 +723,6 @@ def test_missing_marker_locks_until_reconciled(host, monkeypatch):
 
 
 def test_secret_smuggling_in_review_is_rejected(host):
-    import json
-
     from openci_pulumi.results import MARKER
 
     h = host
@@ -713,8 +761,6 @@ def test_interrupted_map_item_keeps_only_ambiguous_lock(host):
 
 
 def test_engine_fallback_keeps_uncertain_mutation_locked(host):
-    import json
-
     h = host
     two_targets(h)
     h.run_id = h.accept(h.hook("pulumi apply confirm " + h.token()))["run_id"]

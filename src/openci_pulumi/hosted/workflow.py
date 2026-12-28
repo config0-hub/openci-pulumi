@@ -11,6 +11,7 @@ import yaml
 from ..results import Failure, require
 from . import gates, transport
 from .engine import ResourceRefused
+from .evidence import BINDING
 from .github import GitHub
 from .registry import Registry, folder_key, registration
 
@@ -46,11 +47,46 @@ def resolve(git, run, name):
     return cfg
 
 
-def check_mutation(db, git, run, intent, consume):
+def build_job(run, folder, cfg, expected_state):
+    job = dict(
+        action=run["action"],
+        commit_hash=run["commit_hash"],
+        folder=folder,
+        execution_id="pulumi-" + uuid.uuid4().hex,
+        files=cfg["files"],
+        backend=cfg["backend"],
+        **{
+            k: cfg[k]
+            for k in ("account", "region", "project", "stack", "identity", "pin", "review_types")
+        },
+    )
+    if run["action"] in gates.GRACE:
+        job["expected_state"] = expected_state
+    return job
+
+
+def preflight(git, run):
+    configs = {}
+    for name in run["selection"]:
+        cfg = resolve(git, run, name)
+        # UUIDs and reviewed SHA-256 state digests are fixed-width hex.
+        # Measure the complete job without assuming a role or taking a lock.
+        job = build_job(run, name, cfg, expected_state="0" * 64)
+        _, job["session_arn"] = transport.target_session(git.settings, job)
+        try:
+            transport.serialize_job(job)
+        except Failure as exc:
+            raise Failure(f"`{name}` {exc}") from None
+        configs[name] = cfg
+    return configs
+
+
+def check_mutation(db, git, run, intent, consume, configs=None):
     if intent:
         names, checkpoint = gates.selection(git, run, intent)
         require(names == run["selection"] and checkpoint == run["checkpoint"], "Changed pipeline")
-    configs = {name: resolve(git, run, name) for name in run["selection"]}
+    if configs is None:
+        configs = {name: resolve(git, run, name) for name in run["selection"]}
     targets = {name: db.owned(run, cfg["identity"]) for name, cfg in configs.items()}
     checked = gates.checked_plan(db, git, run, configs, targets)
     folder = checked["folders"][0]
@@ -71,10 +107,9 @@ def prepare(db, git, run):
     identities = {name: git.settings["targets"][name]["identity"] for name in names}
     require(len(set(identities.values())) == len(names), "Repeated target")
     run.update(status="running", selection=names, checkpoint=checkpoint, identities=identities)
-    # Mutations already check the entire selection against its reviewed plan
-    # here and after grace. Reads need their own pins before the Map can start.
+    configs = preflight(git, run)
     if run["action"] not in gates.GRACE:
-        run["read_pins"] = {name: resolve(git, run, name)["pin"] for name in names}
+        run["read_pins"] = {name: cfg["pin"] for name, cfg in configs.items()}
     db.put(run)
     for identity in sorted(identities.values()):
         target = db.lock(run, identity)
@@ -83,7 +118,7 @@ def prepare(db, git, run):
             db.put(target)
     wait = 0
     if run["action"] in gates.GRACE:
-        folder, _, _ = check_mutation(db, git, run, intent, True)
+        folder, _, _ = check_mutation(db, git, run, intent, True, configs)
         names = [folder] if intent else []
         if intent:
             wait = gates.GRACE[run["action"]] + 1
@@ -95,11 +130,13 @@ def prepare(db, git, run):
 
 def submit(db, git, run, folder):
     action = run["action"]
+    expected_state = None
     if action in gates.GRACE:
         intent = gates.token_record(db, run)
         expected, cfg, target = check_mutation(db, git, run, intent, False)
         require(expected == folder, "Wrong checkpoint")
         source = db.get("run#" + intent["source_run_id"], folder_key(folder))
+        expected_state = source["state_digest"]
     else:
         verify(git, run)
         cfg = resolve(git, run, folder)
@@ -107,18 +144,9 @@ def submit(db, git, run, folder):
         db.owned(run, cfg["identity"])
 
     now = int(time.time())
-    job = dict(
-        action=action,
-        commit_hash=run["commit_hash"],
-        folder=folder,
-        execution_id="pulumi-" + uuid.uuid4().hex,
-        **{
-            k: cfg[k]
-            for k in ("account", "region", "project", "stack", "identity", "pin", "review_types")
-        },
-    )
+    job = build_job(run, folder, cfg, expected_state)
     row = dict(
-        job,
+        {k: job[k] for k in (*BINDING, "review_types")},
         pk=run["pk"],
         sk=folder_key(folder),
         status="preparing",
@@ -127,9 +155,6 @@ def submit(db, git, run, folder):
         deadline=now + cfg["timeout"] + 180,
     )
     db.put(row)
-    job.update(files=cfg["files"], backend=cfg["backend"])
-    if action in gates.GRACE:
-        job.update(expected_state=source["state_digest"])
 
     def before_send():
         # Packaging and STS can take time. Fence a stopped run and recheck the

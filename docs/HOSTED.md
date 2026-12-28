@@ -43,6 +43,9 @@ checkout, local helper import, dependency install from the PR, stack YAML,
 custom runtime, other provider or shared folder. Inputs come from GitHub's
 contents API using `?ref=<40-hex-sha>`. Each file is limited to 100,000 bytes.
 The sealed job including escaped source must be under 120,000 JSON characters.
+Preflight checks every folder's compact JSON before taking locks or assuming
+roles. This includes both files, Unicode escapes, the session ARN and, for
+mutations, the state digest. Packaging checks the final job again.
 The controller parses YAML as data, rejects duplicate keys and aliases, and
 never imports or executes the program. Python runs in CodeBuild only.
 

@@ -19,6 +19,13 @@ from .engine import ResourceRefused, seal, validate_ack, validate_result, valida
 from .evidence import ERRORS, MUTATIONS, validate
 
 
+def target_session(settings, job):
+    lane = "execute" if job["action"] in MUTATIONS else "preview"
+    role = settings["roles"][lane]
+    arn = f"arn:aws:sts::{job['account']}:assumed-role/{role.split('/')[-1]}/{job['execution_id']}"
+    return role, arn
+
+
 def credentials(settings, job, timeout):
     account = job["account"]
     read, write = (settings["roles"][lane] for lane in ("preview", "execute"))
@@ -35,7 +42,7 @@ def credentials(settings, job, timeout):
         and 61 <= timeout <= 3000,
         "Invalid session",
     )
-    role = write if job["action"] in MUTATIONS else read
+    role, expected = target_session(settings, job)
     session = boto3.client("sts").assume_role(
         RoleArn=role,
         RoleSessionName=job["execution_id"],
@@ -49,7 +56,6 @@ def credentials(settings, job, timeout):
         "aws_session_token": session["SessionToken"],
     }
     caller = boto3.client("sts", **target).get_caller_identity()
-    expected = f"arn:aws:sts::{account}:assumed-role/{role.split('/')[-1]}/{job['execution_id']}"
     require(
         caller["Account"] == account and caller["Arn"] == expected, "Wrong target account or session"
     )
@@ -57,9 +63,14 @@ def credentials(settings, job, timeout):
     return {key.upper(): value for key, value in target.items()}
 
 
-def package(job, env):
+def serialize_job(job):
     data = json.dumps(job, separators=(",", ":"))
     require(len(data) < 120000, "Job too large")
+    return data
+
+
+def package(job, env):
+    data = serialize_job(job)
     encrypted = seal(dict(env, OPENCI_PULUMI_JOB=data), os.environ["OPENCI_PULUMI_KMS_KEY"])
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
