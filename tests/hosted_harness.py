@@ -32,6 +32,7 @@ IDENTITY = "pulumistate/messages"
 class Harness:
     comment_id = 0
     head = SHA
+    source_sha = SHA
     now = 0
     approved = True
     pr_state = "open"
@@ -128,7 +129,7 @@ class Harness:
         if path == "issues/7/comments":
             self.comments.append(body["body"])
             return {}
-        assert path.startswith("contents/") and path.endswith("?ref=" + SHA)
+        assert path.startswith("contents/") and path.endswith("?ref=" + self.source_sha)
         name = path.split("?")[0].removeprefix("contents/")
         blob = (
             self.overrides.get(name, json.dumps(self.pipeline))

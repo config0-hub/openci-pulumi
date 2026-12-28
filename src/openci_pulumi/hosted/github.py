@@ -187,10 +187,12 @@ class GitHub:
             source = self.file(sha, filename)
         except (Failure, ValueError, KeyError, TypeError, HTTPException, OSError):
             raise Failure(f"Cannot read pipeline `{filename}` at this commit") from None
+        # Invalid explicit !!bool, !!int and !!timestamp scalars can escape
+        # PyYAML's constructors as ordinary Python exceptions.
         try:
             data = yaml.load(source, DataLoader)
             return pipeline_steps(data)
-        except (yaml.YAMLError, ValueError, RecursionError):
+        except (yaml.YAMLError, ValueError, RecursionError, KeyError, IndexError, AttributeError):
             raise Failure(f"Invalid YAML in pipeline `{filename}`") from None
         except Failure as exc:
             raise Failure(f"Pipeline `{filename}` — {exc}") from None

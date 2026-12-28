@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import time
 
 import boto3
@@ -50,7 +51,7 @@ class Registry:
         item = self.table.get_item(Key={"pk": pk, "sk": sk}, ConsistentRead=True).get("Item")
         return json.loads(json.dumps(item, default=_registry_integer))
 
-    def put(self, row, *, consume=False, lock_run=None):
+    def _write(self, row, *, consume=False):
         revision = row.get("revision", 0)
         condition = {"ConditionExpression": "attribute_not_exists(pk)"}
         if revision:
@@ -68,7 +69,15 @@ class Registry:
         if row["pk"].startswith(("run#", "intent#")):
             row.setdefault("created_at", now)
             row.setdefault("expire_ttl", row["created_at"] + 90 * 86400)
-        update = dict(row, revision=revision + 1, updated_at=now)
+        return {"Item": dict(row, revision=revision + 1, updated_at=now), **condition}
+
+    def _put_pair(self, first, second):
+        self.table.meta.client.transact_write_items(
+            TransactItems=[{"Put": {"TableName": self.table.name, **write}} for write in (first, second)]
+        )
+
+    def put(self, row, *, consume=False, lock_run=None):
+        write = self._write(row, consume=consume)
         try:
             if lock_run:
                 # A stopped Prepare invocation may keep running after EventBridge
@@ -87,16 +96,36 @@ class Registry:
                                 },
                             }
                         },
-                        {"Put": {"TableName": self.table.name, "Item": update, **condition}},
+                        {"Put": {"TableName": self.table.name, **write}},
                     ]
                 )
             else:
-                self.table.put_item(Item=update, **condition)
+                self.table.put_item(**write)
         except ClientError as exc:
             if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
                 raise Conflict from None
             raise
-        row.update(update)
+        row.update(write["Item"])
+
+    def commit_mutation(self, target, folder):
+        """Commit both revisions together. Return False while another poll is writing."""
+        try:
+            self._put_pair(self._write(target), self._write(folder))
+            return True
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "TransactionCanceledException":
+                raise
+            current = self.get(folder["pk"], folder["sk"])
+            if not current or current.get("execution_id") != folder["execution_id"]:
+                raise
+            if current["status"] == "succeeded" and current["state_digest"] == folder["state_digest"]:
+                return True
+            reasons = exc.response.get("CancellationReasons", [])
+            if current["status"] == "running" and any(
+                reason.get("Code") == "TransactionConflict" for reason in reasons
+            ):
+                return False
+            raise
 
     def claim_reply(self, pk, sk):
         """Reserve one POST even if GitHub receives it but the response is lost."""
@@ -109,7 +138,8 @@ class Registry:
     def accept(self, settings, source, key, request):
         trigger = settings["trigger_id"]
         repo = settings["repo"]
-        run_id = run_id_for(settings, source, key)
+        request_id = run_id_for(settings, source, key)
+        run_id = secrets.token_hex(32) if source == "api" else request_id
         now = int(time.time())
         row = dict(
             request,
@@ -125,12 +155,45 @@ class Registry:
             gsi1pk="repo#" + trigger,
             gsi1sk=f"{now:020d}#{run_id}",
         )
+        if source == "api":
+            return self._accept_api(request_id, row)
         try:
             self.put(row)
             return row, True
         except Conflict:
             existing = self.get(row["pk"])
             if existing.get("fingerprint") != row["fingerprint"]:
+                raise Conflict from None
+            return existing, False
+
+    def _accept_api(self, request_id, row):
+        # Reuse the legacy request key for the claim, but give each new run
+        # its own folder partition. DynamoDB expires each item independently.
+        pk = "run#" + request_id
+        write = self._write(row)
+        claim = {
+            "Item": {
+                "pk": pk,
+                "sk": "meta",
+                "api_run_id": row["run_id"],
+                "expire_ttl": row["expire_ttl"],
+            },
+            "ConditionExpression": "attribute_not_exists(pk) OR expire_ttl <= :now",
+            "ExpressionAttributeValues": {":now": row["created_at"]},
+        }
+        try:
+            self._put_pair(claim, write)
+            return write["Item"], True
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "TransactionCanceledException":
+                raise
+            existing = self.get(pk)
+            if not existing or existing["expire_ttl"] <= row["created_at"]:
+                raise
+            # Before separate claims, this key held the run itself.
+            if "api_run_id" in existing:
+                existing = self.get("run#" + existing["api_run_id"])
+            if not existing or existing["fingerprint"] != row["fingerprint"]:
                 raise Conflict from None
             return existing, False
 

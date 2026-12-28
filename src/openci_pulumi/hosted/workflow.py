@@ -191,14 +191,14 @@ def poll(db, run, folder):
     if evidence.get("status") == "failed":
         row.update(evidence)
     else:
+        row.update(status="succeeded", **evidence)
         if row["action"] in gates.GRACE:
             target.update(
                 deleted=row["action"] == "destroy",
                 mutation_run_id=run["run_id"],
                 state_digest=evidence["state_digest"],
             )
-            db.put(target)
-        row.update(status="succeeded", **evidence)
+            return {"pending": not db.commit_mutation(target, row)}
     db.put(row)
     return {"pending": False}
 

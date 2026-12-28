@@ -307,8 +307,10 @@ trusted commit. Send exactly these fields, with 1–20 unique explicit folders.
 ```
 
 HTTP 202 returns `run_id` and boolean `created`. Use 8–128 characters matching
-`[A-Za-z0-9._=-]+` for the key. Repeating the same request returns the original
-ID with `created=false`. A conflicting request returns 409. If startup returns
+`[A-Za-z0-9._=-]+` for the key. During the 90-day retention period, repeating
+the same request returns the original ID with `created=false`. A conflicting
+request returns 409. After expiry, reusing the key creates a fresh run ID even
+if DynamoDB still holds some or all of the previous results. If startup returns
 503, retry with the same key. An accepted run starts a named Standard execution.
 Acceptance alone gives no completion guarantee.
 
@@ -324,6 +326,9 @@ Use consistent reads for the actual run and folder rows.
   Rejected comments reserve the same key with `reply_claimed` and no run ID,
   status or index entry. A separate `summary` sort key reserves the terminal
   PR reply. Both reservations use the run retention period.
+* API acceptance writes the key reservation and run metadata together. The
+  original deterministic request key now holds `api_run_id`. Earlier runs at
+  that key remain replayable until expiry. Use the returned run ID for lookups.
 * The GSI uses `gsi1pk=repo#<trigger_id>` and `gsi1sk=<20-digit epoch>#<run_id>`.
   Folder summaries have the same partition key as their run with
   `sk=folder#<sha256(folder)>`. For drift, true wins and false requires every
@@ -368,6 +373,10 @@ external execution service is aws-execution-engine `2635b40` contract 5.2.
    an uncaught submission or exhausted polling error, the Map discards the
    error payload and Finish reads the registry. An unsettled dispatched job
    can retain its lock even if the engine finished.
+   A successful mutation commits the target checkpoint and folder result in
+   one conditional transaction. Overlapping polls read the same result or
+   continue polling the same execution while the transaction is in progress.
+   The existing registry grants cover these [transactional writes](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html).
    A failed PR preview publication blocks authorization. For an executed
    mutation, inspect `notification_failed` and the terminal registry evidence.
 

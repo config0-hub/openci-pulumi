@@ -3,15 +3,17 @@
 import base64
 import hmac
 import json
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
+from threading import Event
 
 import pytest
 import yaml
 from botocore.exceptions import ClientError
 
 from openci_pulumi.hosted import github, ingress, transport, workflow
-from openci_pulumi.hosted.registry import Registry, folder_key
+from openci_pulumi.hosted.registry import Registry, folder_key, run_id_for
 from openci_pulumi.results import Failure
 from tests.hosted_harness import ACCOUNT, FOLDER, IDENTITY, OTHER, REGION, ROLE
 
@@ -50,6 +52,45 @@ def test_api_and_pr_lifecycle(host):
     exposed = str([h.db.table.scan(), h.comments, h.requests, h.result])
     for secret in ("sensitive-output", "private", h.settings["webhook_secret"]):
         assert secret not in exposed
+
+
+@pytest.mark.parametrize("delete_meta", [True, False])
+def test_expired_api_key_never_reuses_folder_evidence(host, delete_meta):
+    first = host.run(host.api("drift"))
+    old_folder = host.row
+    host.now += 93 * 86400
+    if delete_meta:
+        host.db.table.delete_item(Key={"pk": first["pk"], "sk": "meta"})
+    host.source_sha = "c" * 40
+    request = host.api("drift", commit_hash=host.source_sha)
+    second = host.run(request)
+    assert second["run_id"] != first["run_id"]
+    assert host.row["execution_id"] != old_folder["execution_id"]
+    assert host.row["commit_hash"] == second["commit_hash"] == host.source_sha
+    assert host.db.get(first["pk"], folder_key(FOLDER)) == old_folder
+    assert host.accept(request) == {"created": False, "run_id": second["run_id"]}
+    assert ingress.handler(host.api("drift"), None)["statusCode"] == 409
+    assert len(host.requests) == 2
+
+
+def test_legacy_api_meta_is_idempotent_until_expiry(host):
+    event = host.api("plan")
+    key, request = ingress.api(event, host.settings, event["body"])
+    run_id = run_id_for(host.settings, "api", key)
+    host.db.put(
+        dict(
+            pk="run#" + run_id,
+            sk="meta",
+            run_id=run_id,
+            fingerprint=github.digest(request),
+            status="accepted",
+        )
+    )
+    assert host.accept(event) == {"created": False, "run_id": run_id}
+    assert ingress.handler(host.api(commit_hash="c" * 40), None)["statusCode"] == 409
+    host.now += 93 * 86400
+    fresh = host.accept(event)
+    assert fresh["created"] and fresh["run_id"] != run_id
 
 
 def test_ingress_refusals(host):
@@ -626,6 +667,90 @@ def test_repeated_poll_after_engine_success(host, action):
     assert len(host.requests) == count and len(host.mutations) == (action == "apply")
 
 
+def test_overlapping_mutation_polls_commit_one_checkpoint(host, monkeypatch):
+    two_targets(host)
+    host.run_id = host.accept(host.hook("pulumi apply confirm " + host.token()))["run_id"]
+    host.now += host.step("prepare")["wait"]
+    host.step("submit", folder=FOLDER)
+    host.engine(host.requests[-1])
+    first, second, written, done = Event(), Event(), Event(), Event()
+    collect, put = transport.collect, Registry.put
+
+    def overlap(row):
+        evidence = collect(row)
+        # Both invocations hold the same target and folder revisions.
+        if not first.is_set():
+            first.set()
+            assert second.wait(5)
+        else:
+            second.set()
+            assert written.wait(5)
+        return evidence
+
+    def pause_split_write(db, row, **kwargs):
+        put(db, row, **kwargs)
+        if row["pk"] == "stack#" + IDENTITY:
+            # Reproduce the former gap between two independent writes.
+            written.set()
+            assert done.wait(5)
+
+    def first_poll():
+        try:
+            return host.step("poll", folder=FOLDER)
+        finally:
+            written.set()
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(transport, "collect", overlap)
+        patch.setattr(Registry, "put", pause_split_write)
+        pending = pool.submit(first_poll)
+        assert first.wait(5)
+        try:
+            assert host.step("poll", folder=FOLDER) == {"pending": False}
+        finally:
+            done.set()
+        assert pending.result() == {"pending": False}
+    host.step("finish")
+    run = host.db.get("run#" + host.run_id)
+    target = host.db.get("stack#" + IDENTITY)
+    row = host.db.get(run["pk"], folder_key(FOLDER))
+    assert run["status"] == row["status"] == "succeeded"
+    assert run["step_index"] == 1 and target["mutation_run_id"] == host.run_id
+    assert target["state_digest"] == row["state_digest"] and "owner" not in target
+    assert len(host.requests) == 3 and host.mutations == [(IDENTITY, "apply")]
+    host.now += 2
+    host.run("pulumi plan pipeline demo")
+    host.run("pulumi apply pipeline demo step 2")
+
+
+def test_in_flight_transaction_keeps_polling_same_destroy(host, monkeypatch):
+    host.run("pulumi plan --destroy " + FOLDER)
+    host.run("pulumi destroy " + FOLDER)
+    host.run_id = host.accept(host.hook("pulumi destroy confirm " + host.token()))["run_id"]
+    host.now += host.step("prepare")["wait"]
+    host.step("submit", folder=FOLDER)
+    host.engine(host.requests[-1])
+
+    def busy(*args):
+        raise ClientError(
+            {
+                "Error": {"Code": "TransactionCanceledException"},
+                "CancellationReasons": [{"Code": "TransactionConflict"}, {"Code": "None"}],
+            },
+            "TransactWriteItems",
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Registry, "_put_pair", busy)
+        assert host.step("poll", folder=FOLDER) == {"pending": True}
+    assert host.db.get("run#" + host.run_id, folder_key(FOLDER))["status"] == "running"
+    assert host.step("poll", folder=FOLDER) == {"pending": False}
+    host.step("finish")
+    target = host.db.get("stack#" + IDENTITY)
+    assert target["deleted"] and "owner" not in target
+    assert len(host.requests) == 2 and host.mutations == [(IDENTITY, "destroy")]
+
+
 class TemplateLoader(yaml.SafeLoader):
     pass
 
@@ -644,6 +769,19 @@ def test_cloudformation_has_no_nulls(template):
 def test_template_routes_workflow_failures_and_roles():
     resources = yaml.load(Path("infra/hosted.yaml").read_text(), TemplateLoader)["Resources"]
     controller = resources["Controller"]["Properties"]["Environment"]["Variables"]
+    for role in ("ControllerRole", "IngressRole"):
+        (policy,) = resources[role]["Properties"]["Policies"]
+        (grant,) = [
+            s
+            for s in policy["PolicyDocument"]["Statement"]
+            if s["Resource"] == {"GetAtt": "Registry.Arn"}
+        ]
+        assert grant["Effect"] == "Allow"
+        assert {"dynamodb:GetItem", "dynamodb:PutItem"} <= set(grant["Action"])
+        if role == "IngressRole":
+            assert grant["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"] == ["run#*"]
+        else:
+            assert "dynamodb:ConditionCheckItem" in grant["Action"]
     assert controller["PREVIEW_ROLE_ARN"] == {"Ref": "PreviewRoleArn"}
     assert controller["EXECUTE_ROLE_ARN"] == {"Ref": "ExecuteRoleArn"}
     rule = resources["TerminalEvents"]["Properties"]
@@ -716,6 +854,9 @@ def test_template_routes_workflow_failures_and_roles():
         "steps: [null]",
         "steps: [{parallel: [3]}]",
         "steps: [{folder: [private-value]}]",
+        "steps: [{folder: !!bool bad}]",
+        "steps: [{folder: !!int ''}]",
+        "steps: [{folder: !!timestamp bad}]",
     ],
 )
 def test_pipeline_errors_are_named_and_safe(host, source, monkeypatch):
@@ -728,7 +869,8 @@ def test_pipeline_errors_are_named_and_safe(host, source, monkeypatch):
     else:
         host.overrides[".openci_pulumi/pipelines/demo.yaml"] = source
     run = host.run("pulumi plan pipeline demo", "failed")
-    assert "demo" in run["reason"] and "pipeline" in run["reason"].lower()
+    assert ".openci_pulumi/pipelines/demo.yaml" in run["reason"]
+    assert "!!" not in run["reason"] and "bad" not in run["reason"]
     assert run["reason"] in host.comments[-1]
     assert "private-value" not in str([host.comments, run])
     assert not host.assumes and not host.requests and not host.db.get("stack#" + IDENTITY)
