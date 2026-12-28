@@ -35,6 +35,14 @@ Decrypt failed the preview. The order tests exercise the packaged stack code
 with a stand-in for `newStack` and simulate stop-on-denial and stop-on-failure.
 The engine result envelopes in the tests are fixtures.
 
+The offline authoring tests inspect both packaged `run.py` members with Python's
+AST before exercising the order logic. They check the placement and literal
+values of declarations, initialization order, the worker binding and the
+example's update budget. CI needs no Jiffy checkout. Separately, an isolated
+copy of Jiffy `2f6195719c` accepted both stacks through `introspect_stack`,
+discovered all nine archive members, parsed the source-file action and read
+the 4800-second run limit from the v2 example.
+
 ## Checks still open
 
 Only with separate authorization and coordination with CON-172, use tenant

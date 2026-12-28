@@ -2,6 +2,7 @@
 stacks:
   trial:
     stack: config0-hub:::aws::pulumi_sqs
+    run_timeout: 4800
     arguments:
       aws_default_region: ap-northeast-1
       pulumi_account: "570017720022"

@@ -61,7 +61,10 @@ stacks/_config0_configs/pulumi_sqs_destroy/_files/run.py
 ```
 
 [Source templates](../examples/config0) share an order builder. Packaging inlines
-it into each self-contained `run.py`. The example assumes future publication under
+it into each self-contained `run.py`. Keep the literal input declarations,
+execgroup registration and initialization calls directly inside each `run`.
+Jiffy's ordinary stack scanner rejects these statements in module-level helpers,
+even if the helper is never called. The example assumes future publication under
 `config0-hub:::aws`. If another owner or repo hosts the assets, change the
 execgroup reference in `common.py` and both stack references in the
 [example v2 config](../examples/config0/config0.yaml) before building.
@@ -118,6 +121,10 @@ PR automation, scheduled drift or Terraform executor integration is provided.
    includes extraction, decryption, installation and the operation. Order timeout
    adds 600 seconds for provisioning. Keep it within the 3600-second session cap.
    The publisher's CodeBuild watch adds 720 seconds to the build budget.
+   The example sets `stacks.trial.run_timeout` to 4800 seconds. That covers
+   two 1800-second orders, a 600-second approval and 600 seconds of overhead.
+   The run clock continues during approval. Adjust the run limit when increasing
+   the build or approval timeouts.
    `retries=1` spends the order attempt budget on the first try. Zero or omitted
    defaults to two. This does not ensure exactly-once delivery.
 
