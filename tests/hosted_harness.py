@@ -34,6 +34,7 @@ class Harness:
     head = SHA
     now = 0
     approved = True
+    pr_state = "open"
     invalid_ack = False
     ack = None
     account = ACCOUNT
@@ -111,7 +112,7 @@ class Harness:
         if path == "pulls/7":
             repo = {"full_name": self.settings["repo"]}
             return {
-                "state": "open",
+                "state": self.pr_state,
                 "head": {"sha": self.head, "repo": {"full_name": "fork/repo"} if self.fork else repo},
                 "base": {"ref": "main", "repo": repo},
                 "user": {"login": "author"},
@@ -130,7 +131,7 @@ class Harness:
         assert path.startswith("contents/") and path.endswith("?ref=" + SHA)
         name = path.split("?")[0].removeprefix("contents/")
         blob = (
-            json.dumps(self.pipeline)
+            self.overrides.get(name, json.dumps(self.pipeline))
             if "pipelines/" in name
             else self.overrides.get(name, Path(name).read_text())
         ).encode()

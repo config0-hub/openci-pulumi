@@ -13,8 +13,16 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from ..results import Failure, require
-from .github import GitHub, command, folders
-from .registry import Conflict, Registry, registration
+from .github import ClosedPullRequest, GitHub, command, folders
+from .registry import Conflict, Registry, registration, run_id_for
+
+HELP = (
+    "OpenCI-Pulumi ignored this command. Start in column one and use one line with no trailing newline. "
+    "Use `pulumi plan FOLDER`, `pulumi plan --destroy FOLDER`, `pulumi drift FOLDER` or "
+    "`pulumi report FOLDER`. After review use `pulumi apply FOLDER` or `pulumi destroy FOLDER` "
+    "and then `pulumi apply confirm TOKEN` or `pulumi destroy confirm TOKEN`. "
+    "For pipelines use `pipeline NAME` in place of FOLDER and add `step N` for a change."
+)
 
 
 def api(event, settings, raw):
@@ -51,20 +59,32 @@ def api(event, settings, raw):
     }
 
 
+def reject(git, pr, comment_id, reason, message):
+    # Compete for the same key as acceptance. A closed PR reopening cannot
+    # turn a rejected delivery into a new execution, or vice versa.
+    pk = "run#" + run_id_for(git.settings, "github", comment_id)
+    if Registry().claim_reply(pk, "meta"):
+        try:
+            git.comment(pr, message)
+        except (Failure, HTTPException, OSError, ValueError, RuntimeError):
+            return None, response(502, reason="feedback_failed")
+    return None, response(200, ignored=True, reason=reason)
+
+
 def webhook(event, settings, raw):
     headers = {k.lower(): v for k, v in event["headers"].items()}
     expected = "sha256=" + hmac.digest(settings["webhook_secret"].encode(), raw, "sha256").hex()
     if not hmac.compare_digest(expected, headers.get("x-hub-signature-256", "")):
         raise PermissionError
     if headers.get("x-github-event") != "issue_comment":
-        return None
+        return None, response(200, ignored=True)
     data = json.loads(raw)
     if (
         data["action"] != "created"
         or "pull_request" not in data["issue"]
-        or not data["comment"]["body"].startswith("pulumi ")
+        or not re.match(r"pulumi(?:\s|$)", data["comment"]["body"])
     ):
-        return None
+        return None, response(200, ignored=True)
     pr, comment = data["issue"]["number"], data["comment"]
     actor = comment["user"]["login"]
     if (
@@ -78,9 +98,23 @@ def webhook(event, settings, raw):
     )
     created = datetime.fromisoformat(comment["created_at"].replace("Z", "+00:00"))
     require(created.tzinfo and -60 <= time.time() - created.timestamp() <= 600, "Stale delivery")
-    parsed = command(comment["body"])
     git = GitHub(settings)
-    sha = git.head(pr, actor)
+    try:
+        sha = git.head(pr, actor)
+        if data["issue"].get("state") == "closed":
+            raise ClosedPullRequest("Closed at comment creation")
+    except ClosedPullRequest:
+        return reject(
+            git,
+            pr,
+            comment["id"],
+            "pull_request_not_open",
+            "OpenCI-Pulumi ignored this command because the pull request was closed or merged.",
+        )
+    try:
+        parsed = command(comment["body"])
+    except Failure:
+        return reject(git, pr, comment["id"], "invalid_command", HELP)
     return comment["id"], dict(
         parsed,
         commit_hash=sha,
@@ -112,10 +146,9 @@ def handler(event, context):
             key, request = api(event, settings, raw)
         elif event["routeKey"] == "POST /webhook":
             source = "github"
-            parsed = webhook(event, settings, raw)
-            if not parsed:
-                return response(200, ignored=True)
-            key, request = parsed
+            key, request = webhook(event, settings, raw)
+            if key is None:
+                return request
         else:
             return response(404)
     except PermissionError:

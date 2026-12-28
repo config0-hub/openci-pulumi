@@ -157,7 +157,7 @@ Resources:
                   ResultPath: $.result
                   # Finish closes unfinished rows and preserves ambiguous locks.
                   Catch:
-                    - {ErrorEquals: [States.ALL], ResultPath: null, Next: Done}
+                    - {ErrorEquals: [States.ALL], ResultPath: $.error, Next: Done}
                   Next: Pending
                 Pending:
                   Type: Choice
@@ -170,10 +170,20 @@ Resources:
                   Resource: !GetAtt Controller.Arn
                   Parameters: {phase: poll, run_id.$: $.run_id, folder.$: $.folder}
                   ResultPath: $.result
+                  Retry:
+                    - ErrorEquals:
+                        - Lambda.ServiceException
+                        - Lambda.AWSLambdaException
+                        - Lambda.SdkClientException
+                        - Lambda.TooManyRequestsException
+                      IntervalSeconds: 1
+                      MaxAttempts: 3
+                      BackoffRate: 2.0
                   Catch:
-                    - {ErrorEquals: [States.ALL], ResultPath: null, Next: Done}
+                    - {ErrorEquals: [States.ALL], ResultPath: $.error, Next: Done}
                   Next: Pending
-                Done: {Type: Succeed}
+                # Finish reads the registry. Keep errors out of the Map output.
+                Done: {Type: Pass, Result: {}, End: true}
             Catch:
               - {ErrorEquals: [States.ALL], ResultPath: $.error, Next: Abort}
             Next: Finish

@@ -1,5 +1,6 @@
 """Step Functions tasks. Only run IDs, folder names and wait times enter workflow history."""
 
+import logging
 import os
 import re
 import time
@@ -7,6 +8,7 @@ import uuid
 from http.client import HTTPException
 
 import yaml
+from botocore.exceptions import BotoCoreError, ClientError
 
 from ..results import Failure, require
 from . import gates, transport
@@ -270,13 +272,33 @@ def finish(db, git, run, failure=None):
         and (not run.get("intent_id") or run["status"] != "succeeded")
     ):
         try:
+            require(db.claim_reply(run["pk"], "summary"), "Summary already claimed")
             git.comment(run["notification_target"]["pr_number"], summary(run, rows))
-        except (Failure, HTTPException, OSError, ValueError, RuntimeError):
+        except (Failure, HTTPException, OSError, ValueError, RuntimeError, BotoCoreError, ClientError):
             run["notification_failed"] = True
             if run["action"] in ("plan", "plan_destroy"):
                 run["status"] = "failed"
     db.put(run)
     return release(db, run)
+
+
+def abort(db, run):
+    # Fence late submissions and settle locks before any external notification.
+    run["reason"] = "Workflow interrupted. An engine job may still be running"
+    result = finish(db, None, run, "infrastructure_error")
+    if run["ingress_source"] == "github":
+        try:
+            git = GitHub(registration())
+            if (
+                git.repo == run["repo_name"]
+                and git.settings["trigger_id"] == run["trigger_id"]
+                and db.claim_reply(run["pk"], "summary")
+            ):
+                git.comment(run["notification_target"]["pr_number"], summary(run, []))
+        except Exception:
+            # The registry is already terminal. Never redrive for a lost reply.
+            logging.warning("Could not publish abort for run %s", run["run_id"])
+    return result
 
 
 def release(db, run):
@@ -305,8 +327,10 @@ def task(event):
         return release(db, run)
     git = None
     try:
-        if phase == "abort":
+        if phase == "finalize":
             return finish(db, None, run, "infrastructure_error")
+        if phase == "abort":
+            return abort(db, run)
         if phase in ("poll", "submit"):
             require(run["status"] == "running" and event["folder"] in run["jobs"], "Invalid task")
         if phase == "poll":
@@ -320,7 +344,7 @@ def task(event):
             return finish(db, git, run)
         raise ValueError
     except Exception as exc:
-        if phase in ("abort", "finish"):
+        if phase in ("abort", "finalize", "finish"):
             raise
         if phase == "prepare":
             run["failure_stage"] = "prepare"
@@ -364,7 +388,7 @@ def finalize_event(event, context):
         and re.fullmatch("[a-f0-9]{64}", name),
         "Unexpected workflow event",
     )
-    return handler({"phase": "abort", "run_id": name}, context)
+    return handler({"phase": "finalize", "run_id": name}, context)
 
 
 def handler(event, context):

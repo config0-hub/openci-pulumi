@@ -147,9 +147,10 @@ python3 -m zipfile -e dist/source.zip build/setup
 ## PR commands
 
 Post each command as one line in its own new comment. Start `pulumi` in column
-one. Indented examples, quotes, fenced blocks and comments with line breaks
-are never commands. Use the token returned by the intent instead of the
-placeholder. Check each terminal result before continuing.
+one and omit the trailing newline. Indented examples, quotes, fenced blocks,
+inline code and unrelated comments are ignored silently. Use the token returned
+by the intent instead of the placeholder. Check each terminal result before
+continuing.
 
 ```text
 pulumi plan examples/messages
@@ -177,7 +178,9 @@ Each step is a single `folder` or a nonempty `parallel` list of folders.
 Use up to 20 distinct registered folders. Names are repository relative, at
 most 192 characters, with ASCII alphanumerics, dots, dashes, underscores and
 slashes. Empty, dot, parent and `.git` components are refused. Nested pipelines
-are unsupported. Before starting any read job, the controller validates every
+are unsupported. If the pipeline file is missing, unreadable, empty or
+malformed, the PR result names the pinned file and omits its contents.
+Before starting any read job, the controller validates every
 selected manifest and folder configuration at the pinned SHA and fetches the
 programs as data. A malformed folder blocks the whole batch before role
 assumption. Each submission rechecks its inputs against the recorded digest.
@@ -221,6 +224,19 @@ write, maintain or admin permission. The PR must be open with both head and
 base in the registered repository and the configured base branch. The service
 resolves the current SHA at ingress and checks it again before dispatch.
 Duplicate comment IDs reuse the same run. Changed content or head conflicts.
+
+After signature, sender, operator, permission and repository checks, a command
+on a closed or merged PR gets a short ignored reply. This also covers comments
+created while closed and delivered after reopening. An invalid `pulumi` command
+on an open PR gets usage help, including when it has a trailing newline.
+The webhook returns HTTP 200 with reason `pull_request_not_open` or
+`invalid_command`. Neither case starts a workflow or consumes a token.
+The service never deletes user comments. Submit a correction as a new comment.
+
+The webhook reserves the comment ID before posting a rejection. Redeliveries
+cannot repeat the reply or convert the rejection into a run. If the POST fails
+or its response is lost, the webhook returns HTTP 502 with `feedback_failed`.
+A reserved reply may be missing because the service never repeats that POST.
 
 For both apply and destroy, enable account `enable_apply`, the specific
 `targets[folder].apply` or `.destroy` and the corresponding repository
@@ -305,6 +321,9 @@ Use consistent reads for the actual run and folder rows.
   and PR number. A destroy plan has action `plan_destroy`. Pipeline intents
   include `pipeline_step`. Successful confirmations add `pipeline`,
   `step_index` and `step_count` without `pipeline_step`.
+  Rejected comments reserve the same key with `reply_claimed` and no run ID,
+  status or index entry. A separate `summary` sort key reserves the terminal
+  PR reply. Both reservations use the run retention period.
 * The GSI uses `gsi1pk=repo#<trigger_id>` and `gsi1sk=<20-digit epoch>#<run_id>`.
   Folder summaries have the same partition key as their run with
   `sk=folder#<sha256(folder)>`. For drift, true wins and false requires every
@@ -344,8 +363,21 @@ external execution service is aws-execution-engine `2635b40` contract 5.2.
 4. The controller checks `s3://<done>/<execution_id>/done` every 60 seconds
    until the per-folder deadline including startup and polling margin. It
    validates age, size, trigger, single command, exit and one matching report.
+   Only Poll retries transient Lambda service, SDK or throttle errors, with
+   the OpenCI-TF backoff of 1, 2 and 4 seconds. Submit never retries. After
+   an uncaught submission or exhausted polling error, the Map discards the
+   error payload and Finish reads the registry. An unsettled dispatched job
+   can retain its lock even if the engine finished.
    A failed PR preview publication blocks authorization. For an executed
    mutation, inspect `notification_failed` and the terminal registry evidence.
+
+On a caught workflow failure, Abort records the terminal outcome and handles
+locks before attempting a PR summary. Finish and Abort reserve a single reply
+between them. If the registration is unavailable or changed, GitHub is
+unreachable or a previous summary was already attempted, the abort notice may
+be absent. Check the registry even if an earlier success comment appeared
+before a terminal write failed. The separate EventBridge finalizer has only
+registry access and sends no PR notification.
 
 If interrupted, stop further changes. Examine the run, folder row, engine
 execution ID, done object, CodeBuild status, locks, original stack export,
@@ -362,7 +394,7 @@ Never redrive a mutation, clear a live lock or initialize over an existing stack
 Confirm that controller and engine have stopped. Reconcile any partial changes
 and stale Pulumi lock under operator control. Only then conditionally remove
 the exact DynamoDB owner with a revision check and increment. A new preview
-and confirmation are required. No automatic takeover, retry, repair or rollback
+and confirmation are required. No automatic takeover, mutation retry, repair or rollback
 is provided. Investigate stuck accepted runs against the named workflow before
 resubmitting the same API request. Review retained state and the retained table
 separately when removing infrastructure.

@@ -4,12 +4,16 @@ import base64
 import hashlib
 import json
 import re
-from http.client import HTTPSConnection
+from http.client import HTTPException, HTTPSConnection
 from urllib.parse import quote
 
 import yaml
 
-from ..results import require
+from ..results import Failure, require
+
+
+class ClosedPullRequest(Failure):
+    """Trusted repository and operator, but the PR is closed."""
 
 
 def digest(value):
@@ -43,7 +47,9 @@ def command(body):
         len(body) <= 4096 and body.startswith("pulumi ") and body.splitlines() == [body],
         "Expected one unindented command",
     )
-    _, action, *args = body.split()
+    parts = body.split()
+    require(len(parts) >= 2, "Expected action")
+    _, action, *args = parts
     mutation = action in ("apply", "destroy")
     require(mutation or action in ("plan", "report", "drift"), "Invalid command")
     if action == "plan" and args[:1] == ["--destroy"]:
@@ -66,6 +72,24 @@ def command(body):
         return {"action": action, "pipeline": path(args[1])}
     require(len(args) == 1 and (not mutation or "," not in args[0]), "Expected folder")
     return {"action": action, "folders": folders(args[0].split(","))}
+
+
+def pipeline_steps(data):
+    require(
+        isinstance(data, dict) and set(data) == {"steps"} and isinstance(data["steps"], list),
+        "Expected a steps list",
+    )
+    groups = []
+    for step in data["steps"]:
+        group = step["parallel"] if isinstance(step, dict) and set(step) == {"parallel"} else [step]
+        require(
+            isinstance(group, list)
+            and group
+            and all(isinstance(entry, dict) and set(entry) == {"folder"} for entry in group),
+            "Expected a folder or parallel list of folders",
+        )
+        groups.append([path(entry["folder"]) for entry in group])
+    return folders([f for group in groups for f in group]), digest(groups)
 
 
 class DataLoader(yaml.SafeLoader):
@@ -110,14 +134,16 @@ class GitHub:
         require(permission["permission"] in ("admin", "write", "maintain"), "Write access required")
         pull = self.request(f"pulls/{pr}")
         require(
-            pull["state"] == "open"
-            and pull["head"]["repo"]["full_name"] == self.repo
+            pull["head"]["repo"]["full_name"] == self.repo
             and pull["base"]["repo"]["full_name"] == self.repo
             and pull["base"]["ref"] == self.settings["base"],
             "Untrusted PR",
         )
         sha = pull["head"]["sha"]
         require(re.fullmatch("[0-9a-f]{40}", sha), "Invalid commit")
+        if pull["state"] == "closed" or pull.get("merged") is True:
+            raise ClosedPullRequest("Closed PR")
+        require(pull["state"] == "open", "Untrusted PR")
         if approval and self.settings.get("require_approval", True) is not False:
             latest = {}
             for page in range(1, 11):
@@ -156,17 +182,18 @@ class GitHub:
         return content.decode()
 
     def pipeline(self, sha, name):
-        data = yaml.load(self.file(sha, f".openci_pulumi/pipelines/{path(name)}.yaml"), DataLoader)
-        require(list(data) == ["steps"] and isinstance(data["steps"], list), "Invalid pipeline")
-        groups = []
-        for step in data["steps"]:
-            group = step["parallel"] if list(step) == ["parallel"] else [step]
-            require(
-                isinstance(group, list) and group and all(list(entry) == ["folder"] for entry in group),
-                "Invalid pipeline step",
-            )
-            groups.append([entry["folder"] for entry in group])
-        return folders([f for group in groups for f in group]), digest(groups)
+        filename = f".openci_pulumi/pipelines/{path(name)}.yaml"
+        try:
+            source = self.file(sha, filename)
+        except (Failure, ValueError, KeyError, TypeError, HTTPException, OSError):
+            raise Failure(f"Cannot read pipeline `{filename}` at this commit") from None
+        try:
+            data = yaml.load(source, DataLoader)
+            return pipeline_steps(data)
+        except (yaml.YAMLError, ValueError, RecursionError):
+            raise Failure(f"Invalid YAML in pipeline `{filename}`") from None
+        except Failure as exc:
+            raise Failure(f"Pipeline `{filename}` — {exc}") from None
 
     def config(self, sha, folder):
         binding = self.settings["targets"][folder]

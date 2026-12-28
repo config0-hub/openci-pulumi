@@ -31,6 +31,10 @@ def folder_key(name):
     return "folder#" + hashlib.sha256(name.encode()).hexdigest()
 
 
+def run_id_for(settings, source, key):
+    return digest([settings["trigger_id"], settings["repo"], source, key])
+
+
 def _registry_integer(number):
     # Do not turn a fractional DynamoDB deadline into a valid integer TTL.
     value = int(number)
@@ -94,10 +98,18 @@ class Registry:
             raise
         row.update(update)
 
+    def claim_reply(self, pk, sk):
+        """Reserve one POST even if GitHub receives it but the response is lost."""
+        try:
+            self.put({"pk": pk, "sk": sk, "reply_claimed": True})
+            return True
+        except Conflict:
+            return False
+
     def accept(self, settings, source, key, request):
         trigger = settings["trigger_id"]
         repo = settings["repo"]
-        run_id = digest([trigger, repo, source, key])
+        run_id = run_id_for(settings, source, key)
         now = int(time.time())
         row = dict(
             request,
@@ -118,7 +130,7 @@ class Registry:
             return row, True
         except Conflict:
             existing = self.get(row["pk"])
-            if existing["fingerprint"] != row["fingerprint"]:
+            if existing.get("fingerprint") != row["fingerprint"]:
                 raise Conflict from None
             return existing, False
 

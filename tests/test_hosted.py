@@ -1,11 +1,13 @@
 """PR workflow tests with signed comments, Moto and a fake engine."""
 
 import base64
+import hmac
 import json
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
+import yaml
 from botocore.exceptions import ClientError
 
 from openci_pulumi.hosted import github, ingress, transport, workflow
@@ -62,11 +64,114 @@ def test_ingress_refusals(host):
     assert status(dict(host.api(), requestContext={})) == 403
     event = host.hook("pulumi plan " + FOLDER)
     assert status(dict(event, body=base64.b64encode(b"{}").decode())) == 403
-    assert status(host.hook("pulumi plan x\npulumi apply x")) == 400
-    assert status(host.hook("pulumi apply confirm arbitrary")) == 400
+    assert status(host.hook("pulumi plan x\npulumi apply x")) == 200
+    assert status(host.hook("pulumi apply confirm arbitrary")) == 200
     host.settings["operators"] = []
     assert status(event) == 403
     assert not host.outer
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "pulumi",
+        "pulumi ",
+        "pulumi aply x",
+        "pulumi plan",
+        "pulumi apply a,b",
+        "pulumi plan examples/messages\n",
+        "pulumi destroy confirm private-value",
+    ],
+)
+def test_invalid_command_replies_once_without_starting(host, body):
+    event = host.hook(body)
+    for _ in range(2):
+        result = ingress.handler(event, None)
+        assert result["statusCode"] == 200
+        assert json.loads(result["body"])["reason"] == "invalid_command"
+    (reply,) = host.comments
+    assert "pulumi plan" in reply and "pipeline" in reply and "confirm" in reply
+    assert "private-value" not in reply and "newline" in reply
+    assert not host.outer and not host.assumes and not host.requests
+    assert not any("run_id" in row for row in host.db.table.scan()["Items"])
+
+
+def test_closed_pr_replay_never_consumes_confirmation(host):
+    two_targets(host)
+    token = host.token()
+    event = host.hook("pulumi apply confirm " + token)
+    host.pr_state = "closed"
+    for _ in range(2):
+        result = ingress.handler(event, None)
+        assert result["statusCode"] == 200
+        assert json.loads(result["body"])["reason"] == "pull_request_not_open"
+    assert len(host.comments) == 3 and "closed" in host.comments[-1]
+    host.pr_state = "open"
+    assert ingress.handler(event, None)["statusCode"] == 409
+    assert not host.db.get("intent#" + token)["used"]
+    assert len(host.outer) == 2 and not host.mutations
+
+
+def test_no_rejection_after_accepted_delivery(host):
+    event = host.hook("pulumi plan " + FOLDER)
+    host.run(event)
+    host.pr_state = "closed"
+    ingress.handler(event, None)
+    assert len(host.comments) == 1
+
+
+def test_comment_created_while_closed_is_ignored_after_reopen(host):
+    event = host.hook("pulumi plan " + FOLDER)
+    data = json.loads(base64.b64decode(event["body"]))
+    data["issue"]["state"] = "closed"
+    result = ingress.handler(resign(event, data), None)
+    assert json.loads(result["body"])["reason"] == "pull_request_not_open"
+    assert len(host.comments) == 1 and not host.outer
+
+
+def resign(event, data):
+    raw = json.dumps(data).encode()
+    signature = "sha256=" + hmac.digest(b"s" * 32, raw, "sha256").hex()
+    headers = {**event["headers"], "X-Hub-Signature-256": signature}
+    return dict(event, headers=headers, body=base64.b64encode(raw).decode())
+
+
+def test_feedback_requires_trusted_delivery(host):
+    for state in ("open", "closed"):
+        host.pr_state = state
+        event = host.hook("pulumi aply x")
+        assert ingress.handler(dict(event, headers={}), None)["statusCode"] == 403
+        for field, change in (
+            ("sender", {"login": "other"}),
+            ("repository", {"full_name": "other/repo"}),
+            ("comment", {"created_at": "2000-01-01T00:00:00Z"}),
+        ):
+            data = json.loads(base64.b64decode(event["body"]))
+            data[field].update(change)
+            changed = resign(event, data)
+            assert ingress.handler(changed, None)["statusCode"] in (400, 403)
+        host.permission = "read"
+        assert ingress.handler(event, None)["statusCode"] == 400
+        host.permission = "write"
+        host.fork = True
+        assert ingress.handler(event, None)["statusCode"] == 400
+        host.fork = False
+        host.settings["operators"] = []
+        assert ingress.handler(event, None)["statusCode"] == 403
+        host.settings["operators"] = ["ci-service"]
+    assert not host.comments and not host.outer and not host.db.table.scan()["Items"]
+
+
+def test_ambiguous_help_post_is_not_repeated(host, monkeypatch):
+    def lost_response(self, pr, text):
+        host.comments.append(text)
+        raise OSError("private-value")
+
+    monkeypatch.setattr(github.GitHub, "comment", lost_response)
+    event = host.hook("pulumi plan")
+    assert ingress.handler(event, None)["statusCode"] == 502
+    ingress.handler(event, None)
+    assert len(host.comments) == 1 and not host.outer
 
 
 def test_confirmation_examples_never_consume_a_token(host):
@@ -74,6 +179,7 @@ def test_confirmation_examples_never_consume_a_token(host):
     host.run("pulumi destroy pipeline demo")
     token = host.token()
     command = "pulumi destroy confirm " + token
+    before = host.comments.copy()
     for sample in (
         "    " + command,
         " " + command,
@@ -81,13 +187,19 @@ def test_confirmation_examples_never_consume_a_token(host):
         "\n" + command,
         "> " + command,
         f"```\n{command}\n```",
-        command + "\n",
-        command + "\r\n\r\n",
-        command + "\nmore text",
+        f"`{command}`",
+        "example: " + command,
+        "pulumiverse",
     ):
-        assert ingress.handler(host.hook(sample), None)["statusCode"] in (200, 400)
+        assert ingress.handler(host.hook(sample), None)["statusCode"] == 200
         with pytest.raises(Failure):
             github.command(sample)
+    assert host.comments == before
+    for suffix in ("\n", "\r\n\r\n", "\nmore text"):
+        assert ingress.handler(host.hook(command + suffix), None)["statusCode"] == 200
+        assert "newline" in host.comments[-1] and token not in host.comments[-1]
+        with pytest.raises(Failure):
+            github.command(command + suffix)
     assert not host.db.get("intent#" + token)["used"]
     assert len(host.outer) == 2
     host.run(command)
@@ -209,7 +321,9 @@ def test_no_credit_on_terminal_write_failure(host, monkeypatch):
     monkeypatch.setattr(Registry, "put", fault)
     with pytest.raises(RuntimeError):
         h.run("pulumi apply confirm " + h.token())
+    before = h.comments.copy()
     h.step("abort")
+    assert h.comments == before
     assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
     h.now += 2
     h.run("pulumi plan pipeline demo")
@@ -362,10 +476,12 @@ def test_terminal_during_grace(host, status, monkeypatch):
     h.run_id = h.accept(h.hook("pulumi apply confirm " + h.token()))["run_id"]
     assert h.step("prepare")["wait"] >= 15
     event = terminal_event(h.run_id, status)
+    before = h.comments.copy()
     monkeypatch.setenv("WORKFLOW", event["detail"]["stateMachineArn"])
     for _ in range(2):
         workflow.finalize_event(event, None)
     monkeypatch.setenv("WORKFLOW", "outer")
+    assert h.comments == before
     assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
     h.run("pulumi plan pipeline demo")
 
@@ -463,15 +579,69 @@ def test_codebuild_rejections(host, monkeypatch, code, attempts, locked):
     assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
 
 
+def test_controller_abort_notifies_once_after_cleanup(host, monkeypatch):
+    host.run_id = host.accept(host.hook("pulumi plan " + FOLDER))["run_id"]
+    host.step("prepare")
+
+    def observe(self, pr, text):
+        assert host.db.get("run#" + host.run_id)["status"] == "infrastructure_error"
+        assert "owner" not in host.db.get("stack#" + IDENTITY)
+        host.comments.append(text)
+
+    monkeypatch.setattr(github.GitHub, "comment", observe)
+    host.step("abort")
+    host.step("abort")
+    (reply,) = host.comments
+    assert "infrastructure_error" in reply and host.run_id in reply
+    assert not host.requests
+
+
+def test_abort_with_unavailable_registration_keeps_pending_lock(host):
+    host.run_id = host.accept(host.hook("pulumi plan " + FOLDER))["run_id"]
+    host.step("prepare")
+    host.step("submit", folder=FOLDER)
+    host.settings.clear()
+    host.step("abort")
+    assert host.db.get("run#" + host.run_id)["status"] == "infrastructure_error"
+    assert host.db.get("stack#" + IDENTITY)["owner"] == host.run_id
+    assert not host.comments
+
+
+@pytest.mark.parametrize("action", ["plan", "apply"])
+def test_repeated_poll_after_engine_success(host, action):
+    command = "pulumi plan " + FOLDER
+    if action == "apply":
+        two_targets(host)
+        command = "pulumi apply confirm " + host.token()
+    host.run_id = host.accept(host.hook(command))["run_id"]
+    host.now += host.step("prepare")["wait"]
+    assert host.step("submit", folder=FOLDER)["pending"]
+    count = len(host.requests)
+    host.engine(host.requests[-1])
+    for _ in range(3):
+        assert host.step("poll", folder=FOLDER) == {"pending": False}
+    host.step("finish")
+    assert host.db.get("run#" + host.run_id)["status"] == "succeeded"
+    assert "owner" not in host.db.get("stack#" + IDENTITY)
+    assert len(host.requests) == count and len(host.mutations) == (action == "apply")
+
+
+class TemplateLoader(yaml.SafeLoader):
+    pass
+
+
+TemplateLoader.add_multi_constructor("!", lambda loader, tag, node: {tag: loader.construct_scalar(node)})
+TemplateLoader.add_constructor(
+    "tag:yaml.org,2002:null", lambda loader, node: pytest.fail(f"CloudFormation null {node.start_mark}")
+)
+
+
+@pytest.mark.parametrize("template", sorted(Path("infra").glob("*.yaml")))
+def test_cloudformation_has_no_nulls(template):
+    yaml.load(template.read_text(), TemplateLoader)
+
+
 def test_template_routes_workflow_failures_and_roles():
-    import yaml
-
-    class TemplateLoader(yaml.SafeLoader):
-        pass
-
-    TemplateLoader.add_multi_constructor(
-        "!", lambda loader, tag, node: {tag: loader.construct_scalar(node)}
-    )
     resources = yaml.load(Path("infra/hosted.yaml").read_text(), TemplateLoader)["Resources"]
     controller = resources["Controller"]["Properties"]["Environment"]["Variables"]
     assert controller["PREVIEW_ROLE_ARN"] == {"Ref": "PreviewRoleArn"}
@@ -492,9 +662,26 @@ def test_template_routes_workflow_failures_and_roles():
     assert states["Grace"]["SecondsPath"] == "$.wait"
     fan = states["Folders"]
     assert fan["MaxConcurrency"] == 20
-    assert "Retry" not in fan and "Retry" not in fan["ItemProcessor"]["States"]["Submit"]
+    tasks = fan["ItemProcessor"]["States"]
+    assert [name for name, state in (states | tasks).items() if "Retry" in state] == ["Poll"]
+    assert tasks["Poll"]["Retry"] == [
+        {
+            "ErrorEquals": [
+                "Lambda.ServiceException",
+                "Lambda.AWSLambdaException",
+                "Lambda.SdkClientException",
+                "Lambda.TooManyRequestsException",
+            ],
+            "IntervalSeconds": 1,
+            "MaxAttempts": 3,
+            "BackoffRate": 2.0,
+        }
+    ]
     for task in ("Submit", "Poll"):
-        assert fan["ItemProcessor"]["States"][task]["Catch"][0]["Next"] == "Done"
+        assert tasks[task]["Catch"] == [
+            {"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Done"}
+        ]
+    assert tasks["Done"] == {"Type": "Pass", "Result": {}, "End": True}
     assert resources["Runs"]["Properties"]["AuthorizationType"] == "AWS_IAM"
     assert resources["Webhook"]["Properties"]["RouteKey"] == "POST /webhook"
     demo = yaml.load(Path("infra/demo-roles.yaml").read_text(), TemplateLoader)["Resources"]
@@ -517,6 +704,34 @@ def test_template_routes_workflow_failures_and_roles():
     assert "PutObject" not in str(demo["Shared"]) and "DeleteQueue" not in str(demo["Shared"])
     assert "PrincipalTag/PulumiPrefix" in str(demo["Execute"])
     assert "TagSession" in str(resources["ControllerRole"])
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        None,
+        "",
+        "steps: [private-value",
+        "[]",
+        "steps: [null]",
+        "steps: [{parallel: [3]}]",
+        "steps: [{folder: [private-value]}]",
+    ],
+)
+def test_pipeline_errors_are_named_and_safe(host, source, monkeypatch):
+    if source is None:
+
+        def missing(*args):
+            raise Failure("GitHub request failed")
+
+        monkeypatch.setattr(github.GitHub, "file", missing)
+    else:
+        host.overrides[".openci_pulumi/pipelines/demo.yaml"] = source
+    run = host.run("pulumi plan pipeline demo", "failed")
+    assert "demo" in run["reason"] and "pipeline" in run["reason"].lower()
+    assert run["reason"] in host.comments[-1]
+    assert "private-value" not in str([host.comments, run])
+    assert not host.assumes and not host.requests and not host.db.get("stack#" + IDENTITY)
 
 
 def test_webhook_replay_and_live_permissions(host):
