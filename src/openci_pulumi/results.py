@@ -77,7 +77,7 @@ def drift_outcome(changes):
     return "drift_detected" if any(n for kind, n in changes.items() if kind != "same") else "clean"
 
 
-def preview(raw, empty=False):
+def preview_document(raw, empty=False):
     doc = json.loads(raw)
     require(isinstance(doc, dict) and type(doc.get("duration")) is int, "Incomplete Pulumi preview")
     for diagnostic in doc.get("diagnostics", []):
@@ -87,8 +87,13 @@ def preview(raw, empty=False):
         return {}, []
     changes = validate_counts(doc.get("changeSummary"))
     require(changes and isinstance(doc.get("steps"), list) and doc["steps"], "Missing preview steps")
+    return changes, doc["steps"]
+
+
+def preview(raw, empty=False):
+    changes, steps = preview_document(raw, empty)
     review = []
-    for step in doc["steps"]:
+    for step in steps:
         if f"::{QUEUE}::" in step["urn"]:
             require(re.fullmatch("[a-z-]+", step["op"]), "Invalid queue step")
             item = {"queue": step["op"]}

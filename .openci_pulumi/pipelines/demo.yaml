@@ -1,0 +1,3 @@
+steps:
+  - folder: examples/messages
+  - folder: examples/settings

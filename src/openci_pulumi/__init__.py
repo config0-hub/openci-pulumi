@@ -1,1 +1,1 @@
-"""One AWS SQS trial using Pulumi's native state and operations."""
+"""OpenCI Python Pulumi runners and hosted orchestration."""

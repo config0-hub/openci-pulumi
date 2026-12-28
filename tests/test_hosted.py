@@ -1,0 +1,675 @@
+"""PR workflow tests with signed comments, Moto and a fake engine."""
+
+import base64
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from botocore.exceptions import ClientError
+
+from openci_pulumi.hosted import github, ingress, transport, workflow
+from openci_pulumi.hosted.registry import Registry, folder_key
+from openci_pulumi.results import Failure
+from tests.hosted_harness import ACCOUNT, FOLDER, IDENTITY, OTHER, REGION, ROLE
+
+
+def test_api_and_pr_lifecycle(host):
+    h = host
+    first = h.run(h.api())
+    assert first["status_rank"] == 2 and first["expire_ttl"] - first["created_at"] == 90 * 86400
+    assert not h.comments
+    assert h.accept(h.api()) == {"created": False, "run_id": first["run_id"]}
+    assert ingress.handler(h.api(commit_hash="f" * 40), None)["statusCode"] == 409
+    h.run("pulumi apply " + FOLDER, "failed")
+    plan = h.run("pulumi plan pipeline demo")
+    assert "update 1" in h.comments[-1] and OTHER in h.comments[-1]
+    intent = h.run("pulumi apply pipeline demo step 1")
+    token = h.token()
+    record = h.db.get("intent#" + token)
+    assert record["source_run_id"] == plan["run_id"] and record["used"] is False
+    assert record["pipeline_sha256"] == github.digest([[FOLDER], [OTHER]])
+    assert intent["pipeline_step"] == 1 and intent["command_comment_id"] == 3
+    confirmed = h.run("pulumi apply confirm " + token)
+    assert h.now >= 15 and "step 2" in h.comments[-1]
+    assert confirmed["step_index"] == 1 and "pipeline_step" not in confirmed
+    assert h.db.get("intent#" + token)["used"] is True
+    h.run("pulumi apply confirm " + token, "failed")
+    h.run(h.api("report"))
+    drift = h.run(h.api("drift"))
+    assert h.row["drift_detected"] and drift["drift_detected"]
+    assert h.assumes.count(h.settings["roles"]["execute"]) == 1
+    listed = h.db.table.query(
+        IndexName="repo_created",
+        KeyConditionExpression="gsi1pk = :pk",
+        ExpressionAttributeValues={":pk": "repo#demo"},
+    )["Items"]
+    assert any(r["run_id"] == confirmed["run_id"] for r in listed)
+    exposed = str([h.db.table.scan(), h.comments, h.requests, h.result])
+    for secret in ("sensitive-output", "private", h.settings["webhook_secret"]):
+        assert secret not in exposed
+
+
+def test_ingress_refusals(host):
+    def status(event):
+        return ingress.handler(event, None)["statusCode"]
+
+    assert status(host.api("apply")) == 400
+    assert status(host.api(trigger_id="other")) == 403
+    assert status(host.api(folders=["../bad"])) == 400
+    assert status(host.api(folders=["unregistered"])) == 403
+    assert status(host.api(role_arn=ROLE)) == 400
+    assert status(dict(host.api(), requestContext={})) == 403
+    event = host.hook("pulumi plan " + FOLDER)
+    assert status(dict(event, body=base64.b64encode(b"{}").decode())) == 403
+    assert status(host.hook("pulumi plan x\npulumi apply x")) == 400
+    assert status(host.hook("pulumi apply confirm arbitrary")) == 400
+    host.settings["operators"] = []
+    assert status(event) == 403
+    assert not host.outer
+
+
+def test_after_grace_head_recheck(host):
+    h = host
+    h.run("pulumi plan " + FOLDER)
+    h.run("pulumi apply " + FOLDER)
+    token = h.token()
+    h.run_id = h.accept(h.hook("pulumi apply confirm " + token))["run_id"]
+    prepared = h.step("prepare")
+    assert prepared["wait"] >= 15
+    h.now += prepared["wait"]
+    h.head = "b" * 40
+    assert not h.step("submit", folder=FOLDER)["pending"]
+    h.step("finish")
+    assert h.db.get("run#" + h.run_id)["status"] == "failed"
+    assert h.db.get("intent#" + token)["used"] is True
+    assert not h.mutations
+
+
+def test_gates(host):
+    h = host
+    h.run("pulumi plan pipeline demo")
+    h.approved = False
+    h.run("pulumi apply pipeline demo", "failed")
+    h.approved = True
+    h.settings["enable_apply"] = False
+    h.run("pulumi apply pipeline demo", "failed")
+    h.settings["enable_apply"] = True
+    h.run("pulumi apply pipeline demo")
+    token = h.token()
+    h.run("pulumi destroy confirm " + token, "failed")
+    h.overrides[FOLDER + "/__main__.py"] = "raise RuntimeError()"
+    h.run("pulumi apply confirm " + token, "failed")
+    h.overrides.clear()
+    h.now += 610
+    h.run("pulumi apply confirm " + token, "failed")
+    assert not h.db.get("intent#" + token)["used"]
+
+
+def test_bad_ack(host):
+    host.invalid_ack = True
+    host.run(host.api(), "infrastructure_error")
+    assert host.db.get("stack#" + IDENTITY)["owner"] == host.run_id
+
+
+def test_corrupt_proof(host):
+    h = host
+    h.run(h.api())
+    step = h.result["steps"][0]
+    for bad in [
+        {"trigger_id": "other"},
+        {"status": "failed"},
+        {"error": "leak"},
+        {"steps": []},
+        {"steps": [dict(step, exit_code=1)]},
+        {"steps": [dict(step, output=step["output"] * 2)]},
+        {"steps": [dict(step, output=step["output"].replace(ACCOUNT, "111111111111"))]},
+    ]:
+        with pytest.raises((Failure, ValueError)):
+            transport.proof(h.row, dict(h.result, **bad))
+
+
+def test_two_checkpoint_pipeline_and_reverse_delete(host):
+    h = host
+    h.pipeline = {"steps": [{"parallel": [{"folder": FOLDER}, {"folder": OTHER}]}]}
+    for action, command, expected in [
+        ("apply", "pulumi plan pipeline demo", [IDENTITY, "pulumistate/settings"]),
+        ("destroy", "pulumi plan --destroy pipeline demo", ["pulumistate/settings", IDENTITY]),
+    ]:
+        h.run(command)
+        h.run(f"pulumi {action} pipeline demo step 2", "failed")
+        h.run(f"pulumi {action} pipeline demo step 1")
+        h.run(f"pulumi {action} confirm " + h.token())
+        assert h.mutations[-1] == (expected[0], action)
+        h.run(f"pulumi {action} pipeline demo step 2", "failed")
+        h.now += 2
+        h.run(command)
+        h.run(f"pulumi {action} pipeline demo step 2")
+        h.run(f"pulumi {action} confirm " + h.token())
+        assert h.mutations[-1] == (expected[1], action)
+    assert len(h.mutations) == 4 and h.now >= 150
+
+
+def test_supersession_and_target_lock(host):
+    h = host
+    h.run("pulumi plan " + FOLDER)
+    h.run("pulumi apply " + FOLDER)
+    old = h.token()
+    h.run("pulumi apply " + FOLDER)
+    fresh = h.token()
+    h.run("pulumi apply confirm " + old, "failed")
+    h.run_id = h.accept(h.hook("pulumi apply confirm " + fresh))["run_id"]
+    assert h.step("prepare")["wait"] >= 15
+    owner = h.run_id
+    h.run("pulumi plan " + FOLDER, "failed")
+    assert h.db.get("stack#" + IDENTITY)["owner"] == owner
+    assert not h.mutations
+
+
+def two_targets(h):
+    h.run("pulumi plan pipeline demo")
+    h.run("pulumi apply pipeline demo step 1")
+
+
+def test_no_credit_on_terminal_write_failure(host, monkeypatch):
+    h = host
+    two_targets(h)
+    put = Registry.put
+
+    def fault(db, row, **kwargs):
+        if row.get("confirm") and row.get("status") == "succeeded":
+            raise RuntimeError("terminal write failed")
+        put(db, row, **kwargs)
+
+    monkeypatch.setattr(Registry, "put", fault)
+    with pytest.raises(RuntimeError):
+        h.run("pulumi apply confirm " + h.token())
+    h.step("abort")
+    assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
+    h.now += 2
+    h.run("pulumi plan pipeline demo")
+    h.run("pulumi apply pipeline demo step 2", "failed")
+    h.run("pulumi apply pipeline demo step 1")
+
+
+def test_replaced_predecessor_invalidates_suffix(host):
+    h = host
+    two_targets(h)
+    h.run("pulumi apply confirm " + h.token())
+    h.run("pulumi plan --destroy " + FOLDER)
+    h.run("pulumi destroy " + FOLDER)
+    h.run("pulumi destroy confirm " + h.token())
+    h.run("pulumi plan pipeline demo")
+    h.run("pulumi apply pipeline demo step 2", "failed")
+    h.run("pulumi apply pipeline demo step 1")
+    h.run("pulumi apply confirm " + h.token())
+    h.now += 2
+    h.run("pulumi plan pipeline demo")
+    h.run("pulumi apply pipeline demo step 2")
+    h.run("pulumi apply confirm " + h.token())
+    assert h.mutations[-1] == ("pulumistate/settings", "apply")
+
+
+def test_expired_predecessor_before_replan_requires_restart(host):
+    h = host
+    two_targets(h)
+    prior = h.run("pulumi apply confirm " + h.token())
+    h.now += 90 * 86400 + 120
+    for key in ("meta", folder_key(FOLDER)):
+        assert h.db.get(prior["pk"], key)["expire_ttl"] < workflow.time.time()
+
+    h.run("pulumi plan pipeline demo")
+    h.run("pulumi apply pipeline demo step 2", "failed")
+    assert len(h.mutations) == 1
+    h.run("pulumi apply pipeline demo step 1")
+    replacement = h.run("pulumi apply confirm " + h.token())
+    h.now += 2
+    h.run("pulumi plan pipeline demo")
+    h.run("pulumi apply pipeline demo step 2")
+    completed = h.run("pulumi apply confirm " + h.token())
+    assert completed["predecessors"] == [replacement["run_id"]]
+    assert h.mutations[-1] == ("pulumistate/settings", "apply")
+
+
+@pytest.mark.parametrize("key", ["meta", folder_key(FOLDER)], ids=["run", "folder"])
+@pytest.mark.parametrize("during_grace", [False, True], ids=["at-consumption", "after-grace"])
+def test_predecessor_expiry_blocks_confirmation(host, key, during_grace):
+    h = host
+    two_targets(h)
+    prior = h.run("pulumi apply confirm " + h.token())
+    # Normally the run expires first. Isolate the folder deadline as well.
+    deadline = prior["expire_ttl"]
+    if key != "meta":
+        deadline -= 60
+        h.db.table.update_item(
+            Key={"pk": prior["pk"], "sk": key},
+            UpdateExpression="SET expire_ttl = :deadline",
+            ExpressionAttributeValues={":deadline": deadline},
+        )
+    h.now += deadline - int(workflow.time.time()) - 8
+    h.run("pulumi plan pipeline demo")
+    h.run("pulumi apply pipeline demo step 2")
+    token = h.token()
+    requests = len(h.requests)
+    if not during_grace:
+        h.now += 8
+    h.run("pulumi apply confirm " + token, "failed")
+    assert h.db.get(prior["pk"], key)["expire_ttl"] <= workflow.time.time()
+    intent = h.db.get("intent#" + token)
+    assert intent["expires_at"] > workflow.time.time()
+    assert intent["used"] is during_grace
+    assert len(h.requests) == requests
+    assert len(h.mutations) == 1
+
+
+@pytest.mark.parametrize("ttl", [None, "9999999999", Decimal("9999999999.5")])
+def test_invalid_predecessor_retention_denies_intent(host, ttl):
+    h = host
+    two_targets(h)
+    prior = h.run("pulumi apply confirm " + h.token())
+    if ttl is None:
+        del prior["expire_ttl"]
+    else:
+        prior["expire_ttl"] = ttl
+    h.db.table.put_item(Item=prior)
+    h.now += 2
+    h.run("pulumi plan pipeline demo")
+    h.run("pulumi apply pipeline demo step 2", "failed")
+
+
+@pytest.mark.parametrize("error", ["sts", "refusal", "denied"])
+def test_known_undispatched_releases(host, error, monkeypatch):
+    h = host
+    with monkeypatch.context() as patch:
+        if error == "sts":
+            patch.setattr(h, "account", "999999999999")
+        elif error == "refusal":
+            patch.setattr(h, "ack", {"status": "error", "errors": ["bucket not allowed"]})
+        else:
+
+            def denied(**kwargs):
+                raise ClientError(
+                    {
+                        "Error": {"Code": "AccessDeniedException", "Message": "denied"},
+                        "ResponseMetadata": {"HTTPStatusCode": 403, "RetryAttempts": 0},
+                    },
+                    "Invoke",
+                )
+
+            patch.setattr(h, "invoke", denied)
+        h.run(h.api(), "infrastructure_error")
+    assert "owner" not in h.db.get("stack#" + IDENTITY)
+    h.run("pulumi plan " + FOLDER)
+
+
+@pytest.mark.parametrize(
+    "ack",
+    [
+        {"status": "error", "error": "dispatch failed"},
+        {"status": "error", "errors": []},
+        {"status": "error", "errors": ["bad"], "extra": 1},
+    ],
+)
+def test_uncertain_ack_locks(host, ack):
+    host.ack = ack
+    host.run(host.api(), "infrastructure_error")
+    assert host.db.get("stack#" + IDENTITY)["owner"] == host.run_id
+
+
+def terminal_event(run_id, status="ABORTED"):
+    prefix = f"arn:aws:states:{REGION}:{ACCOUNT}"
+    return {
+        "source": "aws.states",
+        "detail-type": "Step Functions Execution Status Change",
+        "detail": {
+            "stateMachineArn": prefix + ":stateMachine:outer",
+            "executionArn": prefix + ":execution:outer:" + run_id,
+            "name": run_id,
+            "status": status,
+        },
+    }
+
+
+@pytest.mark.parametrize("status", ["ABORTED", "TIMED_OUT", "FAILED"])
+def test_terminal_during_grace(host, status, monkeypatch):
+    h = host
+    two_targets(h)
+    h.run_id = h.accept(h.hook("pulumi apply confirm " + h.token()))["run_id"]
+    assert h.step("prepare")["wait"] >= 15
+    event = terminal_event(h.run_id, status)
+    monkeypatch.setenv("WORKFLOW", event["detail"]["stateMachineArn"])
+    for _ in range(2):
+        workflow.finalize_event(event, None)
+    monkeypatch.setenv("WORKFLOW", "outer")
+    assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
+    h.run("pulumi plan pipeline demo")
+
+
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+def test_expiry_at_consumption(host, action):
+    h = host
+    if action == "apply":
+        h.run("pulumi plan " + FOLDER)
+    if action == "destroy":
+        h.run("pulumi plan --destroy " + FOLDER)
+    h.run(f"pulumi {action} " + FOLDER)
+    h.now += 590
+    h.run(f"pulumi {action} confirm " + h.token())
+    assert h.mutations
+
+
+def test_lane_swap(host):
+    h = host
+    roles = h.settings["roles"]
+    roles["preview"], roles["execute"] = roles["execute"], roles["preview"]
+    h.run(h.api("report"), "infrastructure_error")
+    assert not h.assumes
+
+
+def test_late_submit_cannot_cross_abort(host, monkeypatch):
+    h = host
+    h.run_id = h.accept(h.api())["run_id"]
+    h.step("prepare")
+
+    def interrupted(job, env):
+        h.step("abort")
+        return b"sealed"
+
+    monkeypatch.setattr(transport, "package", interrupted)
+    assert not h.step("submit", folder=FOLDER)["pending"]
+    assert not h.requests
+    assert "owner" not in h.db.get("stack#" + IDENTITY)
+
+
+def test_no_late_locks_after_abort(host):
+    h = host
+    h.run_id = h.accept(h.api())["run_id"]
+    h.step("prepare")
+    stale = h.db.get("run#" + h.run_id)
+    h.step("abort")
+    with pytest.raises(ClientError, match="TransactionCanceledException"):
+        h.db.lock(stale, IDENTITY)
+
+
+def test_terminal_event_rejects_other_workflows_and_preserves_pending(host, monkeypatch):
+    h = host
+    h.run_id = h.accept(h.api())["run_id"]
+    h.step("prepare")
+    assert h.step("submit", folder=FOLDER)["pending"]
+    event = terminal_event(h.run_id)
+    monkeypatch.setenv("WORKFLOW", event["detail"]["stateMachineArn"])
+    wrong = {**event, "detail": {**event["detail"], "name": "1" * 64}}
+    with pytest.raises(Failure):
+        workflow.finalize_event(wrong, None)
+    workflow.finalize_event(event, None)
+    assert h.db.get("stack#" + IDENTITY)["owner"] == h.run_id
+    assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
+
+
+@pytest.mark.parametrize(
+    "code,attempts,locked",
+    [
+        ("AccessDeniedException", 0, False),
+        ("AccessDeniedException", 1, True),
+        ("ExecutionAlreadyExists", 0, True),
+        ("StateMachineDoesNotExist", 0, False),
+    ],
+)
+def test_codebuild_rejections(host, monkeypatch, code, attempts, locked):
+    h = host
+    h.run("pulumi plan " + FOLDER)
+    h.run("pulumi apply " + FOLDER)
+    h.run_id = h.accept(h.hook("pulumi apply confirm " + h.token()))["run_id"]
+    h.now += h.step("prepare")["wait"]
+
+    def denied(**kwargs):
+        raise ClientError(
+            {
+                "Error": {"Code": code, "Message": "private"},
+                "ResponseMetadata": {"HTTPStatusCode": 400, "RetryAttempts": attempts},
+            },
+            "StartExecution",
+        )
+
+    monkeypatch.setattr(h, "start", denied)
+    h.step("submit", folder=FOLDER)
+    h.step("finish")
+    assert ("owner" in h.db.get("stack#" + IDENTITY)) is locked
+    assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
+
+
+def test_template_routes_workflow_failures_and_roles():
+    import yaml
+
+    class TemplateLoader(yaml.SafeLoader):
+        pass
+
+    TemplateLoader.add_multi_constructor(
+        "!", lambda loader, tag, node: {tag: loader.construct_scalar(node)}
+    )
+    resources = yaml.load(Path("infra/hosted.yaml").read_text(), TemplateLoader)["Resources"]
+    controller = resources["Controller"]["Properties"]["Environment"]["Variables"]
+    assert controller["PREVIEW_ROLE_ARN"] == {"Ref": "PreviewRoleArn"}
+    assert controller["EXECUTE_ROLE_ARN"] == {"Ref": "ExecuteRoleArn"}
+    rule = resources["TerminalEvents"]["Properties"]
+    assert rule["EventPattern"]["detail"] == {
+        "status": ["ABORTED", "TIMED_OUT", "FAILED"],
+        "stateMachineArn": [{"Ref": "Workflow"}],
+    }
+    assert rule["Targets"][0]["Arn"] == {"GetAtt": "Finalizer.Arn"}
+    finalizer = resources["Finalizer"]["Properties"]
+    assert finalizer["Handler"] == "openci_pulumi.hosted.workflow.finalize_event"
+    assert finalizer["Environment"]["Variables"]["WORKFLOW"] == {"Ref": "Workflow"}
+    permission = resources["FinalizerPermission"]["Properties"]
+    assert permission["Principal"] == "events.amazonaws.com"
+    assert permission["SourceArn"] == {"GetAtt": "TerminalEvents.Arn"}
+    states = resources["Workflow"]["Properties"]["Definition"]["States"]
+    assert states["Grace"]["SecondsPath"] == "$.wait"
+    fan = states["Folders"]
+    assert fan["MaxConcurrency"] == 20
+    assert "Retry" not in fan and "Retry" not in fan["ItemProcessor"]["States"]["Submit"]
+    for task in ("Submit", "Poll"):
+        assert fan["ItemProcessor"]["States"][task]["Catch"][0]["Next"] == "Done"
+    assert resources["Runs"]["Properties"]["AuthorizationType"] == "AWS_IAM"
+    assert resources["Webhook"]["Properties"]["RouteKey"] == "POST /webhook"
+    demo = yaml.load(Path("infra/demo-roles.yaml").read_text(), TemplateLoader)["Resources"]
+    (preview,) = demo["Preview"]["Properties"]["Policies"]
+    (lock,) = preview["PolicyDocument"]["Statement"]
+    assert lock["Action"] == ["s3:PutObject", "s3:DeleteObject"]
+    assert lock["Resource"]["Sub"].endswith("/${!aws:PrincipalTag/PulumiPrefix}/.pulumi/locks/*")
+    assert "PutObject" not in str(demo["Shared"]) and "DeleteQueue" not in str(demo["Shared"])
+    assert "PrincipalTag/PulumiPrefix" in str(demo["Execute"])
+    assert "TagSession" in str(resources["ControllerRole"])
+
+
+def test_webhook_replay_and_live_permissions(host):
+    event = host.hook("pulumi plan " + FOLDER)
+    run = host.run(event)
+    assert host.accept(event) == {"created": False, "run_id": run["run_id"]}
+    host.head = "f" * 40
+    assert ingress.handler(event, None)["statusCode"] == 409
+    host.fork = True
+    assert ingress.handler(event, None)["statusCode"] == 400
+    host.fork = False
+    host.permission = "read"
+    assert ingress.handler(event, None)["statusCode"] == 400
+    assert len(host.requests) == 1
+
+
+def test_explicit_read_batch_failure_and_drift(host):
+    host.fail.add(IDENTITY)
+    run = host.run(f"pulumi drift {FOLDER},{OTHER}", "failed")
+    assert run["drift_detected"] is True
+    assert host.row["status"] == "failed" and "drift_detected" not in host.row
+    assert host.db.get(run["pk"], folder_key(OTHER))["status"] == "succeeded"
+    assert "sensitive-output" not in str([host.comments, host.db.table.scan()])
+    host.run("pulumi plan pipeline demo", "failed")
+    host.run("pulumi apply pipeline demo", "failed")
+    assert len(host.requests) == 4
+
+
+def test_no_dispatch_for_bad_target_or_manifest(host):
+    event = host.api()
+    host.settings["targets"][OTHER]["prefix"] = "messages"
+    assert ingress.handler(event, None)["statusCode"] == 400
+    host.settings["targets"][OTHER]["prefix"] = "settings"
+    host.settings["account"] = "999999999999"
+    assert ingress.handler(event, None)["statusCode"] == 400
+    host.settings["account"] = ACCOUNT
+    for text in (
+        "runtime: python\nname: openci-messages\nbackend: {url: evil}",
+        "name: openci-messages\nruntime: python\nruntime: nodejs",
+        "name: &n x\nruntime: *n",
+    ):
+        host.overrides[FOLDER + "/Pulumi.yaml"] = text
+        host.run("pulumi plan " + FOLDER, "failed")
+    assert not host.requests
+
+
+def test_revalidate_permissions_and_gates(host):
+    h = host
+    h.run("pulumi plan pipeline demo")
+    h.target["apply"] = False
+    h.run("pulumi apply pipeline demo", "failed")
+    h.target["apply"] = True
+    h.overrides[OTHER + "/.openci_pulumi/config.yaml"] = "apply: {allow: false}"
+    h.run("pulumi plan pipeline demo")
+    h.run("pulumi apply pipeline demo", "failed")
+    h.overrides.clear()
+    two_targets(h)
+    h.run_id = h.accept(h.hook("pulumi apply confirm " + h.token()))["run_id"]
+    h.now += h.step("prepare")["wait"]
+    h.approved = False
+    assert not h.step("submit", folder=FOLDER)["pending"]
+    h.step("finish")
+    assert "Current approval required" in h.comments[-1]
+    assert not h.mutations and len(h.requests) == 6
+
+
+def test_replaced_native_state_and_old_plan(host):
+    h = host
+    two_targets(h)
+    h.run("pulumi apply confirm " + h.token())
+    h.states[IDENTITY] = "c" * 64
+    h.now += 2
+    h.run("pulumi plan pipeline demo")
+    h.run("pulumi apply pipeline demo step 2", "failed")
+    assert "Predecessor state changed" in h.comments[-1]
+    h.now += 3601
+    h.run("pulumi apply pipeline demo", "failed")
+    assert len(h.mutations) == 1
+
+
+def test_unpublished_preview_and_mutation_post_failure(host, monkeypatch):
+    def unavailable(*args):
+        raise OSError("sensitive-output")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(github.GitHub, "comment", unavailable)
+        assert host.run("pulumi plan " + FOLDER, "failed")["notification_failed"]
+    host.run("pulumi apply " + FOLDER, "failed")
+    two_targets(host)
+    monkeypatch.setattr(github.GitHub, "comment", unavailable)
+    assert host.run("pulumi apply confirm " + host.token())["notification_failed"]
+    assert len(host.mutations) == 1
+
+
+def test_failed_mutation_is_never_resubmitted(host):
+    h = host
+    two_targets(h)
+    h.fail.add(IDENTITY)
+    event = h.hook("pulumi apply confirm " + h.token())
+    run = h.run(event, "failed")
+    assert len(h.requests) == 3
+    assert h.accept(event)["created"] is False
+    assert h.step("submit", folder=FOLDER) == {}
+    assert h.db.get(run["pk"])["status"] == "failed"
+    h.run("pulumi apply pipeline demo step 2", "failed")
+    assert len(h.requests) == 3
+
+
+def test_missing_marker_locks_until_reconciled(host, monkeypatch):
+    h = host
+    h.run_id = h.accept(h.api())["run_id"]
+    h.step("prepare")
+    assert h.step("submit", folder=FOLDER)["pending"]
+    monkeypatch.setattr(transport, "time", type("Late", (), {"time": lambda: 10**11}))
+    assert not h.step("poll", folder=FOLDER)["pending"]
+    h.step("finish")
+    assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
+    assert h.db.get("stack#" + IDENTITY)["owner"] == h.run_id
+
+
+def test_secret_smuggling_in_review_is_rejected(host):
+    import json
+
+    from openci_pulumi.results import MARKER
+
+    h = host
+    h.run(h.api())
+    step = h.result["steps"][0]
+    result = json.loads(step["output"].removeprefix(MARKER))
+    for changes in [
+        {"changes": {"password": 1}},
+        {"output": "sensitive-output"},
+        {"review": [{"op": "create", "count": 1, "type": "sensitive-output"}]},
+        {"pin": "a" * 64},
+        {"state_digest": "bad"},
+        {"managed": False},
+    ]:
+        step["output"] = MARKER + json.dumps(result | changes)
+        with pytest.raises(Failure):
+            transport.proof(h.row, h.result)
+
+
+def test_interrupted_map_item_keeps_only_ambiguous_lock(host):
+    h = host
+    h.run_id = h.accept(h.hook("pulumi plan pipeline demo"))["run_id"]
+    assert h.step("prepare")["folders"] == [FOLDER, OTHER]
+    for folder in (FOLDER, OTHER):
+        assert h.step("submit", folder=folder)["pending"]
+    h.engine(h.requests[-1])
+    assert not h.step("poll", folder=OTHER)["pending"]
+    # First polling Lambda timed out. The Map catches it and routes to Finish.
+    h.step("finish")
+    run = h.db.get("run#" + h.run_id)
+    assert run["status"] == "infrastructure_error"
+    assert h.db.get(run["pk"], folder_key(OTHER))["status"] == "succeeded"
+    assert "owner" not in h.db.get("stack#pulumistate/settings")
+    assert h.db.get("stack#" + IDENTITY)["owner"] == h.run_id
+    assert "previewed" in h.comments[-1] and "infrastructure_error" in h.comments[-1]
+
+
+def test_engine_fallback_keeps_uncertain_mutation_locked(host):
+    import json
+
+    h = host
+    two_targets(h)
+    h.run_id = h.accept(h.hook("pulumi apply confirm " + h.token()))["run_id"]
+    h.now += h.step("prepare")["wait"]
+    assert h.step("submit", folder=FOLDER)["pending"]
+    trigger = h.requests[-1]["trigger_id"]
+    raw = {"trigger_id": trigger, "status": "failed", "steps": [], "error": "timeout: sensitive-output"}
+    h.s3.put_object(Bucket="results", Key=trigger + "/done", Body=json.dumps(raw).encode())
+    assert not h.step("poll", folder=FOLDER)["pending"]
+    h.step("finish")
+    assert h.db.get("stack#" + IDENTITY)["owner"] == h.run_id
+    assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
+    assert "sensitive-output" not in str([h.comments, h.db.table.scan()])
+
+
+def test_confirmation_cannot_change_pipeline_or_skip_wait(host):
+    h = host
+    two_targets(h)
+    h.run_id = h.accept(h.hook("pulumi apply confirm " + h.token()))["run_id"]
+    assert h.step("prepare")["wait"] >= 15
+    assert not h.step("submit", folder=FOLDER)["pending"]
+    h.step("finish")
+    assert "Confirmation not ready" in h.comments[-1]
+    h.run("pulumi apply pipeline demo")
+    h.run_id = h.accept(h.hook("pulumi apply confirm " + h.token()))["run_id"]
+    h.now += h.step("prepare")["wait"]
+    h.pipeline["steps"].reverse()
+    assert not h.step("submit", folder=FOLDER)["pending"]
+    h.step("finish")
+    assert "Changed pipeline" in h.comments[-1]
+    assert len(h.requests) == 2

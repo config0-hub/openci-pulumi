@@ -4,3 +4,6 @@ recursive-include scripts *.py
 recursive-include docs *.md
 recursive-include examples *.yaml *.py
 recursive-include tests *.py
+recursive-include infra *.yaml *.json
+include .openci_pulumi/pipelines/demo.yaml
+include examples/*/.openci_pulumi/config.yaml

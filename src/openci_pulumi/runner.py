@@ -94,7 +94,7 @@ class Pulumi:
             raise Failure(f"pulumi {args[0]} exited {proc.returncode}{detail}")
         return proc.stdout
 
-    def state(self):
+    def deployment(self):
         doc = json.loads(self.command("stack", "export", "--stack", self.target["stack"]))
         deployment = doc["deployment"]
         require(
@@ -111,6 +111,10 @@ class Pulumi:
                 and provider["state"]["encryptedkey"],
                 "Expected AWS KMS state",
             )
+        return deployment
+
+    def state(self):
+        deployment = self.deployment()
         managed = []
         for resource in deployment.get("resources", []):
             kind = resource["type"]

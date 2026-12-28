@@ -1,14 +1,22 @@
 # OpenCI-Pulumi
 
-This trial runs one Python Pulumi project, `openci-sqs`, in one AWS account. It manages
+OpenCI-Pulumi runs Python Pulumi projects in one AWS account per installation.
+The [hosted guide](docs/HOSTED.md) covers GitHub PR comments, IAM `POST /runs`,
+deployment and recovery. Try the [demo pipeline](.openci_pulumi/pipelines/demo.yaml)
+with `pulumi plan pipeline demo` after setup. Its queue and parameter have separate
+S3 state. Each mutation needs a reviewed preview and a single-use confirmation.
+Pulumi runs native updates. No Pulumi Cloud account or saved plan is required.
+
+The standalone and authored Config0 trial runs the dedicated project `openci-sqs`. It manages
 the standard queue `openci-pulumi-<stack>` with `Purpose=openci-pulumi-test` and
 exports `queueUrl`. Use a dedicated stack and reserve its queue name in the account
-and region. Pulumi owns updates, locking and state. No Pulumi Cloud account is needed.
+and region. Pulumi owns updates, locking and state.
 
 The [Config0 guide](docs/CONFIG0.md) covers the CodeBuild source, authored orders,
 result handling and removal. **Live use is pending.** The inspected Jiffy path
 does not select a read-only target session per operation. Resolve that permission
-gap before running the example in Config0.
+gap before running the example in Config0. The hosted controller assumes its own
+separate roles. Config0 GitOps routing still requires platform work.
 
 ## Build and test without cloud credentials
 
@@ -23,18 +31,23 @@ make ci
 ```
 
 `make build` produces the sdist, universal wheel, `dist/source.zip` and
-`dist/config0-assets.zip`. `make check` also installs the wheel into the active
-environment, lints and runs the fast tests. `make ci` adds the installed lifecycle.
-The GitHub Actions workflow runs the same target and retains the four artifacts.
+`dist/config0-assets.zip`. `make hosted` adds the Lambda bundle `dist/hosted.zip`.
+It verifies the OpenCI-TF SHA-256 for SOPS 3.9.4 linux.amd64. Set `SOPS_BIN`,
+put that binary on PATH or allow its download from GitHub Releases.
+`make check` also installs the wheel into the active environment, lints the
+templates and Python, checks the distributions and runs the fast tests.
+`make ci` adds both installed lifecycles. GitHub Actions runs the same target
+and retains all five artifacts.
 
 Builds and cache preparation download from Python package indexes and
 `get.pulumi.com/releases`. The lifecycle itself uses a local wheel directory,
 verified cached binaries, dummy credentials, loopback Moto and a rejecting proxy
 for nonlocal CLI traffic. It uses the real CLI, Python SDK and provider against
-simulated STS, S3, KMS and SQS. It tests a second installation, duplicate init,
+simulated STS, S3, KMS, SSM and SQS. It tests a second installation, duplicate init,
 KMS denial, previews, repeat update, tag drift, a denied read, unchanged checkpoint,
 destroy and lock traffic. Order tests simulate the Config0 runtime and its decision
-handling. See [verification notes](docs/VERIFICATION.md).
+handling. The hosted test signs simulated comments and executes the sealed jobs
+through two apply and two reverse destroy checkpoints. See [verification notes](docs/VERIFICATION.md).
 
 ## Install the standalone runner
 

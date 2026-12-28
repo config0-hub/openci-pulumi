@@ -1,0 +1,357 @@
+# Hosted Pulumi jobs
+
+Deploy one controller per trusted GitHub repository and trigger in one commercial
+AWS account and Region. The example runs [messages](../examples/messages/__main__.py)
+and [settings](../examples/settings/__main__.py) as separate Python projects.
+A Standard Step Functions workflow locks the targets in DynamoDB and sends one
+job per selected folder to an existing aws-execution-engine installation. The
+controller reads the engine's S3 results and posts a review on the originating PR.
+Use the [standalone or authored trial](../README.md) separately, on its own stack.
+
+**Trust the repository, selected commits and operators before enabling reads.**
+Preview runs Python. A collaborator can write arbitrary code, read state, call AWS
+using the job's privileges or try to reach the build service role. This package
+doesn't sandbox hostile programs. Use private, controlled contributions, a dedicated
+engine and restricted network, build role and bucket policies. Keep deployment
+code, engine source and done objects writable only by trusted services. A forged
+done object can misrepresent execution. Never give the target roles access to
+these buckets, the SOPS key, registration, registry or controller.
+
+## Project contract
+
+Each folder has three inputs at the full commit SHA.
+
+* `Pulumi.yaml` declares the registered project name and `runtime: python`.
+  An optional string description is the only other field.
+* `__main__.py` is the complete UTF-8 program. It may use the standard library
+  and the [pinned packages](../src/openci_pulumi/requirements.txt), including
+  Pulumi 3.225.1 and pulumi-aws 7.20.0. Use the default AWS provider with the
+  supplied Region and credentials. Manage AWS resources with Pulumi. Avoid
+  side effects in Python. Use public resource type names for reviews.
+* `.openci_pulumi/config.yaml` contains only the independent opt-ins below.
+  Omitting a gate leaves it closed. Use `{}` for reads only.
+
+```yaml
+apply:
+  allow: true
+destroy:
+  allow: true
+```
+
+Only the manifest and program enter the scratch directory. There is no repository
+checkout, local helper import, dependency install from the PR, stack YAML,
+custom runtime, other provider or shared folder. Inputs come from GitHub's
+contents API using `?ref=<40-hex-sha>`. Each file is limited to 100,000 bytes.
+The sealed job including escaped source must be under 120,000 JSON characters.
+The controller parses YAML as data, rejects duplicate keys and aliases, and
+never imports or executes the program. Python runs in CodeBuild only.
+
+Registration supplies the account, Region, state bucket, unique single-component
+prefix, project, stack, timeout and allowed public `review_types`. Use simple
+letters, digits, underscores and dashes for the three names, starting with a letter
+or digit, up to 64 characters. Use a dedicated bucket without dots. Reserve one
+prefix per target permanently. Each prefix has its own initialized DIY backend,
+KMS-backed secrets manager and native Pulumi lock files. The controller also
+locks `stack#<bucket>/<prefix>`. Keep a single writer for each stack and avoid
+sharing physical AWS resources across projects.
+
+## Prepare the demo
+
+These are operator steps for a future authorized deployment. Only simulation has
+been verified. Run `make ci` as in the [README](../README.md) first.
+
+1. Use Linux x86_64, a private deployment bucket, the existing engine's internal
+   package and done buckets, SOPS KMS key, init-job Lambda and unqualified Standard
+   CodeBuild workflow ARN. Use the engine's default Python 3.13 image with enough
+   temporary space for a fresh bootstrap per job. Allow downloads from the Python
+   package index and get.pulumi.com. Keep all resources in the installation account
+   and Region. Set lifecycles on packages and results. Extra bucket encryption
+   keys require corresponding IAM and key policy grants.
+2. Supply a private, versioned state bucket and a separate KMS key for Pulumi
+   secrets. Use a setup session with state, lock, KMS encrypt and decrypt access.
+   Verify account and Region first. Initialize each stack **once**. The following
+   Bash example runs from the checkout and uses only the demo manifests for setup.
+   Replace the three variables and choose a new empty installation directory.
+
+```bash
+export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1
+state_bucket=replace-with-dedicated-state-bucket
+state_key=alias/replace-with-state-key
+account=123456789012
+test "$(aws sts get-caller-identity --query Account --output text)" = "$account" || exit 1
+python3 -m zipfile -e dist/source.zip build/setup
+(
+  set -eu
+  cd build/setup
+  unset PYTHONPATH PYTHONHOME
+  python3 -I bootstrap.py
+  export PATH="$PWD/.runtime/bin:$PATH" PULUMI_HOME="$PWD/.runtime/home"
+  export PULUMI_SKIP_UPDATE_CHECK=true
+  init_project() {
+    mkdir "$1"
+    cp "../../examples/$1/Pulumi.yaml" "$1/"
+    export PULUMI_BACKEND_URL="s3://$state_bucket/$1?region=$AWS_REGION&awssdk=v2"
+    pulumi -C "$1" stack init "$2" --non-interactive \
+      --secrets-provider "awskms://$state_key?region=$AWS_REGION"
+  }
+  init_project messages inbox
+  init_project settings config
+)
+```
+
+3. Prepare a Secrets Manager secret encrypted with the service default key.
+   Copy the shape of [registration.example.json](../infra/registration.example.json).
+   Replace the examples, including the random webhook secret of at least 32
+   characters and a different random STS external ID of at least 16 characters.
+   Use a token restricted to the registered repository with contents, metadata,
+   PR, collaborator permission and review reads plus issue comment write access.
+   Register the exact repo, base, operators, reviewers, API role ARNs, bucket,
+   account and Region. Reserve the two named target roles and put their prospective
+   ARNs in the secret. Leave mutation gates disabled. Never commit the filled file.
+4. Upload `dist/hosted.zip` to a new immutable deployment key and deploy
+   [hosted.yaml](../infra/hosted.yaml) with `CAPABILITY_IAM`. Supply `CodeBucket`,
+   `CodeKey`, `RegistrationSecretArn`, `PackageBucket`, `DoneBucket`, `SopsKeyArn`,
+   `EngineInitArn`, `EngineCodeBuildArn`, `PreviewRoleArn` and `ExecuteRoleArn`.
+   Use exact ARNs. The controller checks both lanes against deployment values.
+   The service creates separate ingress, controller and finalizer Lambda roles,
+   a retained DynamoDB table, the workflow, a terminal event rule and an HTTP API.
+   Restrict direct Lambda, Step Functions and registry writes to these services.
+5. Deploy [demo-roles.yaml](../infra/demo-roles.yaml) with `CAPABILITY_NAMED_IAM`,
+   the first stack's `ControllerRoleArn` output, matching `ExternalId`, `StateBucket`
+   and `StateKeyArn`. Use a secure channel for the external ID. Check the role
+   outputs against registration. The controller requests the session tag
+   `PulumiPrefix` for each target. The example grants state object access under
+   the selected prefix, bucket listing, KMS decrypt and relevant resource reads.
+   Inspection can create and remove objects only under the selected backend's
+   `.pulumi/locks/`. Pulumi needs those locks even for some preview-only commands.
+   Only the execution role can write checkpoints and mutate the selected demo
+   resource. The SSM provider calls `DescribeParameters`. This exposes parameter
+   metadata across the Region to the settings session. Review that visibility.
+   Reserve the queue `openci-pulumi-messages` and parameter
+   `/openci-pulumi/settings`. Adapt the trust tag list, resource policies,
+   review types and key policies for other projects. Verify effective grants
+   including boundaries and resource policies before use.
+6. Make the example files and [pipeline](../.openci_pulumi/pipelines/demo.yaml)
+   available on the trusted head. Configure a GitHub webhook on the repository
+   using output `WebhookUrl`, the registered HMAC secret, JSON, TLS verification
+   and issue comment events. Grant authorized API callers `execute-api:Invoke`
+   on `InvokeRunsArn`. Start with reads, inspect the actual sessions and results,
+   then explicitly enable the desired mutation gates. Drain active runs and
+   discard pending reviews before changing the deployment, targets or permissions.
+
+## PR commands
+
+Post each command as its own new comment. Use the token returned by the intent
+instead of the placeholder. Check each terminal result before continuing.
+
+```text
+pulumi plan examples/messages
+pulumi apply examples/messages
+pulumi apply confirm TOKEN
+pulumi report examples/messages,examples/settings
+pulumi drift examples/messages
+pulumi plan --destroy examples/messages
+pulumi destroy examples/messages
+pulumi destroy confirm TOKEN
+```
+
+Reads accept 1–20 distinct comma-separated folders. Each ad hoc mutation takes
+one folder. A named pipeline uses `.openci_pulumi/pipelines/<name>.yaml`.
+For example, the following group is also valid as the complete demo pipeline.
+
+```yaml
+steps:
+  - parallel:
+      - folder: examples/messages
+      - folder: examples/settings
+```
+
+Each step is a single `folder` or a nonempty `parallel` list of folders.
+Use up to 20 distinct registered folders. Names are repository relative, at
+most 192 characters, with ASCII alphanumerics, dots, dashes, underscores and
+slashes. Empty, dot, parent and `.git` components are refused. Nested pipelines
+are unsupported. All reads fan out together regardless of groups. A failed
+folder fails the run while siblings can finish and show their own outcomes.
+Preview dependencies must already be available when the full preview starts.
+
+```text
+pulumi plan pipeline demo
+pulumi apply pipeline demo step 1
+pulumi apply confirm TOKEN
+pulumi plan pipeline demo
+pulumi apply pipeline demo step 2
+pulumi apply confirm NEW_TOKEN
+pulumi report pipeline demo
+pulumi drift pipeline demo
+pulumi plan --destroy pipeline demo
+pulumi destroy pipeline demo step 1
+pulumi destroy confirm DELETE_TOKEN
+pulumi plan --destroy pipeline demo
+pulumi destroy pipeline demo step 2
+pulumi destroy confirm LAST_TOKEN
+```
+
+Apply flattens the listed order. Destroy reverses the entire flattened order,
+including the members of a parallel group. The first step defaults to 1. Each
+checkpoint changes exactly one folder. Start a fresh full preview in a later
+epoch second than the last successful confirmation. Every folder must succeed.
+Every earlier checkpoint must still be the target's latest successful mutation,
+with matching retained terminal run and folder evidence, head, PR, action,
+pipeline digest, position, input pin, state digest and predecessor IDs. A
+replacement, opposite mutation or expired history invalidates later progress.
+Restart at step 1 after a new preview if necessary.
+
+### What authorizes a change
+
+The webhook validates the raw HMAC-SHA256 body, event, repository, matching
+sender and actor, comment time (at most ten minutes old and at most one minute
+ahead), and positive PR and comment IDs. A registered operator needs current
+write, maintain or admin permission. The PR must be open with both head and
+base in the registered repository and the configured base branch. The service
+resolves the current SHA at ingress and checks it again before dispatch.
+Duplicate comment IDs reuse the same run. Changed content or head conflicts.
+
+For both apply and destroy, enable account `enable_apply`, the specific
+`targets[folder].apply` or `.destroy` and the corresponding repository
+`allow`. The gates apply to the selected and remaining folders. With the default
+`require_approval: true`, at least one registered reviewer other than the PR
+author must have a current approval on this SHA. A later change request or
+dismissal by that reviewer revokes their approval.
+
+A published PR preview of the correct kind must still be latest for every
+required target, match the inputs and be less than an hour old. A superseding
+API preview cannot authorize a mutation. The intent comment identifies the
+source run, folder and head, with fenced JSON containing `intent_id`,
+`confirm_token`, `expires_at`, `pipeline` and `step`. The eight-hex token is
+public to PR readers. A new signed command from an authorized operator must
+consume it once within 600 seconds. The controller conditionally records the
+consumer, then waits at least 15 seconds for apply or 60 seconds for destroy
+with a one-second rounding allowance. Expiry after consumption is allowed.
+The workflow rechecks ownership, head, approval, source, gates and checkpoint
+evidence after grace. Closing the PR, revoking access or stopping the workflow
+during grace can prevent dispatch. Changes after the last check can race a job.
+
+### What the review means
+
+| Command | Native operation and evidence |
+| --- | --- |
+| plan | `pulumi preview --json` against recorded state |
+| plan --destroy | `pulumi destroy --preview-only --json` |
+| apply | One native `pulumi up --yes --skip-preview --json` after approval |
+| destroy | One native `pulumi destroy --yes --skip-preview --json` and an empty managed inventory |
+| drift | `pulumi refresh --preview-only --json`. Clean and changes are both successful checks |
+| report | Stack export with managed resource counts by public type |
+
+Every operation selects the existing stack, checks the pinned CLI, Python SDK and
+provider, and checks the deployment for pending operations and KMS secrets.
+Before a mutation the worker checks that the exported deployment digest still
+matches the reviewed state. This detects a replaced checkpoint. Pulumi evaluates
+the update itself, with **no saved plan or guarantee of identical changes**.
+There is a race before native locking, so exclude external writers. A plan
+compares recorded state, while drift compares against AWS. Neither repairs
+drift. Destroy leaves the stack, history, state bucket and keys. Pulumi's own
+retention settings can leave physical resources in AWS.
+
+PRs show native totals (which can include stack and provider operations), managed
+counts and grouped step types. Only registered public types are named. Other
+types are grouped as `other`. An unchanged step can be absent. Inspect the
+pinned source for resource details. Raw inputs, names, values, outputs,
+diagnostics, environment and exported state stay out of comments and registry.
+This is a generic AWS resource inventory. The standalone SQS URL and Purpose
+checks still belong to the original trial.
+
+## API and registry
+
+Sign `POST /runs` under the stack's `ApiUrl` for service `execute-api`.
+Use one of the exact registered IAM callers and a permitted read action
+(`plan`, `drift` or `report`). Assumed role callers are normalized to pathless
+IAM role ARNs. The authorized API operator is responsible for selecting a
+trusted commit. Send exactly these fields, with 1–20 unique explicit folders.
+
+```json
+{
+  "trigger_id": "demo",
+  "commit_hash": "0123456789abcdef0123456789abcdef01234567",
+  "action": "plan",
+  "idempotency_key": "c0-12345678",
+  "folder_mode": "explicit",
+  "folders": ["examples/messages", "examples/settings"]
+}
+```
+
+HTTP 202 returns `run_id` and boolean `created`. Use 8–128 characters matching
+`[A-Za-z0-9._=-]+` for the key. Repeating the same request returns the original
+ID with `created=false`. A conflicting request returns 409. If startup returns
+503, retry with the same key. An accepted run starts a named Standard execution.
+Acceptance alone gives no completion guarantee.
+
+Authorize trusted readers for DynamoDB GetItem and Query on `RegistryTable`
+and Query on its `repo_created` index. The table includes short-lived tokens.
+Use consistent reads for the actual run and folder rows.
+
+* `run#<run_id>/meta` carries trigger, repo, commit, action and status.
+  Match `command_comment_id` exactly and check `notification_target.type`
+  and PR number. A destroy plan has action `plan_destroy`. Pipeline intents
+  include `pipeline_step`. Successful confirmations add `pipeline`,
+  `step_index` and `step_count` without `pipeline_step`.
+* The GSI uses `gsi1pk=repo#<trigger_id>` and `gsi1sk=<20-digit epoch>#<run_id>`.
+  Folder summaries have the same partition key as their run with
+  `sk=folder#<sha256(folder)>`. For drift, true wins and false requires every
+  folder to answer false. Missing means unknown.
+* `accepted` and `running` are nonterminal. Only `succeeded` confirms success.
+  `failed` and `infrastructure_error` are terminal. Run, folder and
+  `intent#<token>/meta` records have 90-day TTL. Stack rows persist.
+  Pipeline digest is SHA-256 of compact JSON arrays of folder groups in forward order.
+
+At Jiffy `2f6195719c`, the Config0 GitOps driver emits TF commands and the
+watcher grant names the TF registry. Future platform work must map the Pulumi
+registration, typed operations, command prefix, source selection, existing
+approval path, registry watch permissions and write-back. A consumer should
+persist the accepted ID before parking and resume from the registry. This
+package makes no platform change. The existing [authored integration](CONFIG0.md)
+keeps its own interactive order and three-step engine collector.
+
+## Dispatch, interruption and recovery
+
+The workflow follows OpenCI-CF `688339e` for ingress, controller tasks,
+conditional ownership, checkpoint history and terminal EventBridge handling.
+The command and registry conventions follow OpenCI-TF `9e128b2`. The only
+external execution service is aws-execution-engine `2635b40` contract 5.2.
+
+1. The controller assumes the appropriate tagged target role and checks its
+   STS account and session ARN. The worker verifies both again. Job timeout
+   is 61–3000 seconds. The session lasts at least 900 seconds and includes
+   600 seconds above the job budget within the one-hour role chaining limit.
+2. SOPS encrypts the credentials and pinned job with the engine's KMS key.
+   A fresh ZIP contains `secrets.enc.json`, the trusted wheel, requirements,
+   bootstrap and a fixed shell launcher. Only normal engine fields reach the
+   engine workflow. Source, tokens and credentials stay out of workflow inputs.
+3. Reads invoke init-job synchronously for submission with `execution_target=codebuild`.
+   Mutations start the engine's Standard CodeBuild workflow once with a unique
+   name, derived deadlines and the normal engine image. All use `sh job.sh`.
+   The bootstrap installs verified CLI and plugin archives and exact Python pins.
+4. The controller checks `s3://<done>/<execution_id>/done` every 60 seconds
+   until the per-folder deadline including startup and polling margin. It
+   validates age, size, trigger, single command, exit and one matching report.
+   A failed PR preview publication blocks authorization. For an executed
+   mutation, inspect `notification_failed` and the terminal registry evidence.
+
+If interrupted, stop further changes. Examine the run, folder row, engine
+execution ID, done object, CodeBuild status, locks, original stack export,
+pending operations and live AWS resources. Keep raw evidence private.
+A scoped EventBridge rule handles stopped, timed-out or failed outer executions.
+It preserves terminal results and releases only undispatched or settled targets.
+The controller records `dispatch_possible` before sending. An exact init-job
+resource refusal or definitive first-attempt service denial permits release.
+Missing or malformed evidence, lost acknowledgements and uncertain mutation
+timeouts can retain the owner. Event delivery may be delayed or missed.
+Stopping the outer workflow does **not** cancel an engine job.
+
+Never redrive a mutation, clear a live lock or initialize over an existing stack.
+Confirm that controller and engine have stopped. Reconcile any partial changes
+and stale Pulumi lock under operator control. Only then conditionally remove
+the exact DynamoDB owner with a revision check and increment. A new preview
+and confirmation are required. No automatic takeover, retry, repair or rollback
+is provided. Investigate stuck accepted runs against the named workflow before
+resubmitting the same API request. Review retained state and the retained table
+separately when removing infrastructure.
