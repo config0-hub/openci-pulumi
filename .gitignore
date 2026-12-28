@@ -8,3 +8,7 @@ dist/
 build/
 .pytest_cache/
 .ruff_cache/
+/infra/registration*.json
+!/infra/registration.example.json
+/infra/registration*.yaml
+/examples/*/Pulumi.*.yaml

@@ -6,6 +6,8 @@ import time
 import uuid
 from http.client import HTTPException
 
+import yaml
+
 from ..results import Failure, require
 from . import gates, transport
 from .engine import ResourceRefused
@@ -34,7 +36,12 @@ def verify(git, run):
 
 
 def resolve(git, run, name):
-    cfg = git.config(run["commit_hash"], name)
+    try:
+        cfg = git.config(run["commit_hash"], name)
+    except yaml.YAMLError:
+        raise Failure(f"Invalid YAML in `{name}`") from None
+    except Failure as exc:
+        raise Failure(f"`{name}` {exc}") from None
     require(cfg["identity"] == run["identities"][name], "Target changed")
     return cfg
 
@@ -64,6 +71,10 @@ def prepare(db, git, run):
     identities = {name: git.settings["targets"][name]["identity"] for name in names}
     require(len(set(identities.values())) == len(names), "Repeated target")
     run.update(status="running", selection=names, checkpoint=checkpoint, identities=identities)
+    # Mutations already check the entire selection against its reviewed plan
+    # here and after grace. Reads need their own pins before the Map can start.
+    if run["action"] not in gates.GRACE:
+        run["read_pins"] = {name: resolve(git, run, name)["pin"] for name in names}
     db.put(run)
     for identity in sorted(identities.values()):
         target = db.lock(run, identity)
@@ -92,6 +103,7 @@ def submit(db, git, run, folder):
     else:
         verify(git, run)
         cfg = resolve(git, run, folder)
+        require(cfg["pin"] == run["read_pins"][folder], "Inputs changed after preflight")
         db.owned(run, cfg["identity"])
 
     now = int(time.time())

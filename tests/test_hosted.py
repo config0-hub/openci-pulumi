@@ -68,6 +68,31 @@ def test_ingress_refusals(host):
     assert not host.outer
 
 
+def test_confirmation_examples_never_consume_a_token(host):
+    host.run("pulumi plan --destroy pipeline demo")
+    host.run("pulumi destroy pipeline demo")
+    token = host.token()
+    command = "pulumi destroy confirm " + token
+    for sample in (
+        "    " + command,
+        " " + command,
+        "\t" + command,
+        "\n" + command,
+        "> " + command,
+        f"```\n{command}\n```",
+        command + "\n",
+        command + "\r\n\r\n",
+        command + "\nmore text",
+    ):
+        assert ingress.handler(host.hook(sample), None)["statusCode"] in (200, 400)
+        with pytest.raises(Failure):
+            github.command(sample)
+    assert not host.db.get("intent#" + token)["used"]
+    assert len(host.outer) == 2
+    host.run(command)
+    assert host.mutations == [("pulumistate/settings", "destroy")]
+
+
 def test_after_grace_head_recheck(host):
     h = host
     h.run("pulumi plan " + FOLDER)
@@ -476,6 +501,18 @@ def test_template_routes_workflow_failures_and_roles():
     (lock,) = preview["PolicyDocument"]["Statement"]
     assert lock["Action"] == ["s3:PutObject", "s3:DeleteObject"]
     assert lock["Resource"]["Sub"].endswith("/${!aws:PrincipalTag/PulumiPrefix}/.pulumi/locks/*")
+    shared = demo["Shared"]["Properties"]
+    assert shared["Roles"] == [{"Ref": "Preview"}, {"Ref": "Execute"}]
+    (describe,) = [
+        stmt
+        for stmt in shared["PolicyDocument"]["Statement"]
+        if stmt["Action"] == "ssm:DescribeParameters"
+    ]
+    assert describe["Effect"] == "Allow" and describe["Resource"] == "*"
+    assert describe["Condition"]["StringEquals"] == {
+        "aws:PrincipalTag/PulumiPrefix": "settings",
+        "aws:RequestedRegion": {"Ref": "AWS::Region"},
+    }
     assert "PutObject" not in str(demo["Shared"]) and "DeleteQueue" not in str(demo["Shared"])
     assert "PrincipalTag/PulumiPrefix" in str(demo["Execute"])
     assert "TagSession" in str(resources["ControllerRole"])
@@ -505,6 +542,42 @@ def test_explicit_read_batch_failure_and_drift(host):
     host.run("pulumi plan pipeline demo", "failed")
     host.run("pulumi apply pipeline demo", "failed")
     assert len(host.requests) == 4
+
+
+@pytest.mark.parametrize("action", ["plan", "plan --destroy", "drift", "report"])
+@pytest.mark.parametrize(
+    "path,invalid",
+    [
+        ("Pulumi.yaml", "name: wrong\nruntime: python"),
+        (".openci_pulumi/config.yaml", "apply: {allow: 1}"),
+        (".openci_pulumi/config.yaml", "apply: [private-invalid-yaml"),
+    ],
+)
+def test_pipeline_preflight_rejects_entire_selection(host, action, path, invalid):
+    host.overrides[OTHER + "/" + path] = invalid
+    run = host.run(f"pulumi {action} pipeline demo", "failed")
+    assert not host.assumes and not host.requests
+    assert run["failure_stage"] == "prepare"
+    assert not host.db.get("stack#" + IDENTITY)
+    assert OTHER in host.comments[-1]
+    assert "private-invalid-yaml" not in str([host.comments, run])
+
+
+@pytest.mark.parametrize(
+    "path,changed",
+    [
+        ("__main__.py", "print('different source')"),
+        (".openci_pulumi/config.yaml", "{}"),
+        ("Pulumi.yaml", "name: openci-messages\nruntime: python\ndescription: updated"),
+    ],
+)
+def test_read_submission_rechecks_preflight_pin(host, path, changed):
+    host.run_id = host.accept(host.hook("pulumi plan pipeline demo"))["run_id"]
+    prepared = host.step("prepare")
+    assert prepared["folders"] == [FOLDER, OTHER]
+    host.overrides[FOLDER + "/" + path] = changed
+    assert not host.step("submit", folder=FOLDER)["pending"]
+    assert not host.assumes and not host.requests
 
 
 def test_no_dispatch_for_bad_target_or_manifest(host):

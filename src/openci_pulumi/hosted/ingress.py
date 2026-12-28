@@ -62,7 +62,7 @@ def webhook(event, settings, raw):
     if (
         data["action"] != "created"
         or "pull_request" not in data["issue"]
-        or not data["comment"]["body"].strip().startswith("pulumi ")
+        or not data["comment"]["body"].startswith("pulumi ")
     ):
         return None
     pr, comment = data["issue"]["number"], data["comment"]

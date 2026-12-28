@@ -107,7 +107,9 @@ python3 -m zipfile -e dist/source.zip build/setup
    PR, collaborator permission and review reads plus issue comment write access.
    Register the exact repo, base, operators, reviewers, API role ARNs, bucket,
    account and Region. Reserve the two named target roles and put their prospective
-   ARNs in the secret. Leave mutation gates disabled. Never commit the filled file.
+   ARNs in the secret. Leave mutation gates disabled. Keep filled registrations
+   outside the checkout. The source distribution includes only the two deployment
+   templates and the example registration from `infra/`.
 4. Upload `dist/hosted.zip` to a new immutable deployment key and deploy
    [hosted.yaml](../infra/hosted.yaml) with `CAPABILITY_IAM`. Supply `CodeBucket`,
    `CodeKey`, `RegistrationSecretArn`, `PackageBucket`, `DoneBucket`, `SopsKeyArn`,
@@ -141,8 +143,10 @@ python3 -m zipfile -e dist/source.zip build/setup
 
 ## PR commands
 
-Post each command as its own new comment. Use the token returned by the intent
-instead of the placeholder. Check each terminal result before continuing.
+Post each command as one line in its own new comment. Start `pulumi` in column
+one. Indented examples, quotes, fenced blocks and comments with line breaks
+are never commands. Use the token returned by the intent instead of the
+placeholder. Check each terminal result before continuing.
 
 ```text
 pulumi plan examples/messages
@@ -170,8 +174,12 @@ Each step is a single `folder` or a nonempty `parallel` list of folders.
 Use up to 20 distinct registered folders. Names are repository relative, at
 most 192 characters, with ASCII alphanumerics, dots, dashes, underscores and
 slashes. Empty, dot, parent and `.git` components are refused. Nested pipelines
-are unsupported. All reads fan out together regardless of groups. A failed
-folder fails the run while siblings can finish and show their own outcomes.
+are unsupported. Before starting any read job, the controller validates every
+selected manifest and folder configuration at the pinned SHA and fetches the
+programs as data. A malformed folder blocks the whole batch before role
+assumption. Each submission rechecks its inputs against the recorded digest.
+Reads fan out together regardless of groups. A runtime failure fails the run
+while siblings can finish and show their own outcomes.
 Preview dependencies must already be available when the full preview starts.
 
 ```text

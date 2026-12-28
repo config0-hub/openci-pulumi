@@ -2,8 +2,10 @@ include Makefile
 include requirements-dev.txt
 recursive-include scripts *.py
 recursive-include docs *.md
-recursive-include examples *.yaml *.py
 recursive-include tests *.py
-recursive-include infra *.yaml *.json
+include infra/hosted.yaml infra/demo-roles.yaml infra/registration.example.json
 include .openci_pulumi/pipelines/demo.yaml
-include examples/*/.openci_pulumi/config.yaml
+include examples/config0/30-exec_codebuild.yaml examples/config0/config0.yaml
+include examples/config0/common.py examples/config0/pulumi_sqs.py examples/config0/pulumi_sqs_destroy.py
+include examples/messages/Pulumi.yaml examples/messages/__main__.py examples/messages/.openci_pulumi/config.yaml
+include examples/settings/Pulumi.yaml examples/settings/__main__.py examples/settings/.openci_pulumi/config.yaml

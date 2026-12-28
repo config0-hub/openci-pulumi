@@ -38,12 +38,14 @@ def folders(values):
 
 
 def command(body):
-    require(len(body) <= 4096 and len(body.strip().splitlines()) == 1, "Expected one command")
-    prefix, action, *args = body.strip().split()
-    mutation = action in ("apply", "destroy")
+    # Indentation can turn a confirmation into a Markdown code example.
     require(
-        prefix == "pulumi" and (mutation or action in ("plan", "report", "drift")), "Invalid command"
+        len(body) <= 4096 and body.startswith("pulumi ") and body.splitlines() == [body],
+        "Expected one unindented command",
     )
+    _, action, *args = body.split()
+    mutation = action in ("apply", "destroy")
+    require(mutation or action in ("plan", "report", "drift"), "Invalid command")
     if action == "plan" and args[:1] == ["--destroy"]:
         action = "plan_destroy"
         args.pop(0)
@@ -186,8 +188,8 @@ class GitHub:
             isinstance(project, dict)
             and set(project) <= {"name", "description", "runtime"}
             and isinstance(project.get("description", ""), str)
-            and project["name"] == binding["project"]
-            and project["runtime"] == "python",
+            and project.get("name") == binding["project"]
+            and project.get("runtime") == "python",
             "Expected registered Python project",
         )
         # The program crosses the controller as opaque UTF-8 data only.

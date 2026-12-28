@@ -7,6 +7,31 @@ from pathlib import Path
 from zipfile import ZipFile
 
 
+def test_sdist_excludes_local_configuration(tmp_path):
+    # Rebuild in isolation so the dummy registration never touches an operator's files.
+    (sdist,) = Path("dist").glob("openci_pulumi-*.tar.gz")
+    with tarfile.open(sdist) as archive:
+        archive.extractall(tmp_path, filter="data")
+    (root,) = tmp_path.iterdir()
+    (root / "infra/registration.json").write_text('{"dummy": true}')
+    (root / "infra/local.yaml").write_text("dummy: true")
+    (root / "examples/messages/Pulumi.inbox.yaml").write_text("config: {}")
+    subprocess.run(
+        [sys.executable, "-m", "build", "--sdist", "--no-isolation"],
+        cwd=root,
+        check=True,
+    )
+    (rebuilt,) = (root / "dist").glob("*.tar.gz")
+    with tarfile.open(rebuilt) as archive:
+        names = {m.name.partition("/")[2] for m in archive if m.isfile()}
+    assert {name for name in names if name.startswith("infra/")} == {
+        "infra/hosted.yaml",
+        "infra/demo-roles.yaml",
+        "infra/registration.example.json",
+    }
+    assert "examples/messages/Pulumi.inbox.yaml" not in names
+
+
 def test_distribution(tmp_path):
     dist = Path("dist")
     (wheel,) = dist.glob("openci_pulumi-*.whl")
