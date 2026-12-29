@@ -38,7 +38,10 @@ def aws(service, operation, *args, **options):
             "An error occurred (ValidationError) when calling the DescribeStacks operation: "
             f"Stack with id {NAME} does not exist"
         )
-        if operation == "describe-stacks" and result.stderr.strip() == missing:
+        if operation == "describe-stacks" and result.stderr.strip() in (
+            missing,
+            f"aws: [ERROR]: {missing}",
+        ):
             return None
         sys.exit(f"{service} {operation} failed. Check AWS access and stack events.")
     return json.loads(result.stdout) if result.stdout.strip() else {}

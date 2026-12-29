@@ -20,6 +20,7 @@ ABSENT = (
     "An error occurred (ValidationError) when calling the DescribeStacks operation: "
     "Stack with id demo does not exist"
 )
+PREFIXED_ABSENT = f"aws: [ERROR]: {ABSENT}"
 AWS = """#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -130,10 +131,11 @@ def previous_stack(stack):
     return old
 
 
-@pytest.mark.parametrize("upgrade", [False, True])
-def test_install(operator, upgrade):
+@pytest.mark.parametrize("absence", [ABSENT, PREFIXED_ABSENT, None])
+def test_install(operator, absence):
     run, replies, stack = operator
-    replies["describe-stacks"].insert(0, {"Stacks": [previous_stack(stack)]} if upgrade else ABSENT)
+    upgrade = absence is None
+    replies["describe-stacks"].insert(0, {"Stacks": [previous_stack(stack)]} if upgrade else absence)
     calls = run("install", ok=True)
     replies["describe-stacks"].pop(0)
     run("verify", ok=True, AWS_REGION="", AWS_DEFAULT_REGION="eu-west-1")
@@ -231,7 +233,7 @@ def test_verify(operator, failure):
 
 def test_uninstall(operator):
     run, replies, stack = operator
-    replies["describe-stacks"].append(ABSENT)
+    replies["describe-stacks"].append(PREFIXED_ABSENT)
     for confirmation in ("", ARN + "-other"):
         assert run("uninstall", OPENCI_DELETE_STACK_ID=confirmation)[-1][1] == "describe-stacks"
     calls = run("uninstall", ok=True, OPENCI_DELETE_STACK_ID=ARN)
@@ -258,13 +260,22 @@ def test_uninstall(operator):
     assert run("uninstall", OPENCI_DELETE_STACK_ID=ARN)[-1][1] == "get-template"
 
 
-def test_clean_requires_exact_absence(operator):
+@pytest.mark.parametrize("absence", [ABSENT, PREFIXED_ABSENT])
+def test_clean_requires_exact_absence(operator, absence):
     run, replies, _ = operator
     run("verify-clean")
-    for error in ("private", ABSENT.replace("demo", "other"), {"Stacks": []}):
+    for error in (
+        "private",
+        absence.replace("demo", "other"),
+        absence.replace("ValidationError", "AccessDenied"),
+        absence.replace("DescribeStacks", "DeleteStack"),
+        f"warning: {absence}",
+        f"{absence}\nprivate",
+        {"Stacks": []},
+    ):
         replies["describe-stacks"] = [error]
         run("verify-clean")
-    replies["describe-stacks"] = [ABSENT]
+    replies["describe-stacks"] = [absence]
     run("verify-clean", ok=True)
 
 
