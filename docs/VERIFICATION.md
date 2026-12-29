@@ -6,7 +6,7 @@
 wheel. The lifecycle extracts the actual source zip twice, runs the launcher
 using the authored preview environment through the three srcfile shell steps,
 and exercises fresh projects against the same simulated S3 backend. No AWS or
-Pulumi Cloud login is needed. Tool versions are OpenCI-Pulumi 0.1.0, Python 3.13,
+Pulumi Cloud login is needed. Tool versions are openci-pulumi 0.1.0, Python 3.13,
 Pulumi CLI and Python 3.225.1, AWS provider and Python 7.20.0, Moto 5.1.22.
 
 Observed on Linux x86_64 with `--non-interactive --stack fixture --json`:

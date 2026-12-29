@@ -1,4 +1,4 @@
-# Hosted Pulumi jobs
+# Hosted openci-pulumi jobs
 
 Deploy one controller per trusted GitHub repository and trigger in one commercial
 AWS account and Region. The example runs [messages](../examples/messages/__main__.py)
@@ -339,8 +339,8 @@ Use consistent reads for the actual run and folder rows.
   `intent#<token>/meta` records have 90-day TTL. Stack rows persist.
   Pipeline digest is SHA-256 of compact JSON arrays of folder groups in forward order.
 
-At Jiffy `2f6195719c`, the Config0 GitOps driver emits TF commands and the
-watcher grant names the TF registry. Future platform work must map the Pulumi
+At Jiffy `2f6195719c`, the Config0 GitOps driver emits openci-tf commands and the
+watcher grant names the openci-tf registry. Future platform work must map the openci-pulumi
 registration, typed operations, command prefix, source selection, existing
 approval path, registry watch permissions and write-back. A consumer should
 persist the accepted ID before parking and resume from the registry. This
@@ -349,9 +349,9 @@ keeps its own interactive order and three-step engine collector.
 
 ## Dispatch, interruption and recovery
 
-The workflow follows OpenCI-CF `688339e` for ingress, controller tasks,
+The workflow follows openci-cf `688339e` for ingress, controller tasks,
 conditional ownership, checkpoint history and terminal EventBridge handling.
-The command and registry conventions follow OpenCI-TF `9e128b2`. The only
+The command and registry conventions follow openci-tf `9e128b2`. The only
 external execution service is aws-execution-engine `2635b40` contract 5.2.
 
 1. The controller assumes the appropriate tagged target role and checks its
@@ -370,7 +370,7 @@ external execution service is aws-execution-engine `2635b40` contract 5.2.
    until the per-folder deadline including startup and polling margin. It
    validates age, size, trigger, single command, exit and one matching report.
    Only Poll retries transient Lambda service, SDK or throttle errors, with
-   the OpenCI-TF backoff of 1, 2 and 4 seconds. Submit never retries. After
+   the openci-tf backoff of 1, 2 and 4 seconds. Submit never retries. After
    an uncaught submission or exhausted polling error, the Map discards the
    error payload and Finish reads the registry. An unsettled dispatched job
    can retain its lock even if the engine finished.

@@ -1,0 +1,4 @@
+type: agents-md
+inputs:
+  - .shared-llm/this_repo/layers/llm/this_repo/common/general.md
+output: AGENTS.md

@@ -187,10 +187,10 @@ by explicit removal. No order retries the mutation or clears a lock for you.
 ## Source map
 
 The original checks used Jiffy `2f6195719c`, aws-execution-engine `2635b404`
-contract 5.2 and OpenCI-CF main `688339e`. The paths below use the new
-Config0 workflow names. The CF wheel layout and split between
+contract 5.2 and openci-cf main `688339e`. The paths below use the new
+Config0 workflow names. The openci-cf wheel layout and split between
 submission and terminal evidence carry over. Hosted orchestration is adapted
-separately. Change sets and the single-file publisher adapter are CF-specific.
+separately. Change sets and the single-file publisher adapter are specific to openci-cf.
 
 | Jiffy path below `src/` | Contract used |
 | --- | --- |
