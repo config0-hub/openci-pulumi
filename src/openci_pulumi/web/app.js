@@ -12,8 +12,13 @@ function revealRow(link){
   else if(bounds.bottom>bottom-8)scrollRoot.scrollTop+=Math.ceil(bounds.bottom-bottom+8)
 }
 function rememberDetail(){
-  const pane=$('[data-pane][aria-pressed=true]')
-  if(pane)history.replaceState({pane:pane.dataset.pane,scroll:scrollRoot.scrollTop},'')
+  // Traversal can change the URL before hashchange replaces the old detail.
+  if(!current||location.hash!==url(current.key))return
+  const pane=$('[data-pane][aria-pressed=true]')?.dataset.pane
+  const scroll=scrollRoot.scrollTop
+  if(pane&&(history.state?.pane!==pane||history.state.scroll!==scroll)){
+    history.replaceState({pane,scroll},'')
+  }
 }
 function route(initialLoad=false){
   const [,,v,id]=location.hash.split('/')
@@ -163,7 +168,7 @@ document.addEventListener('click',e=>{
   if(d.act==='clear')clearAll()
   if(d.act==='close')dialog.close()
   if(['keys','guide'].includes(d.act))openHelp(d.act)
-  if(d.pane)showPane(d.pane)
+  if(d.pane){showPane(d.pane);rememberDetail()}
 })
 document.addEventListener('focusin',e=>{
   if(e.target.matches('[data-group]'))showFilter(e.target)
@@ -200,5 +205,6 @@ document.addEventListener('keydown',e=>{
   }
 })
 history.scrollRestoration='manual'
+document.addEventListener('scrollend',rememberDetail)
 window.addEventListener('hashchange',()=>route())
 refresh()
