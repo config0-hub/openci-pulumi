@@ -12,7 +12,7 @@ import pytest
 import yaml
 from botocore.exceptions import ClientError
 
-from openci_pulumi.hosted import github, ingress, transport, workflow
+from openci_pulumi.hosted import github, ingress, transport, worker, workflow
 from openci_pulumi.hosted.registry import Registry, folder_key, run_id_for
 from openci_pulumi.results import Failure
 from tests.hosted_harness import ACCOUNT, FOLDER, IDENTITY, OTHER, REGION, ROLE
@@ -26,9 +26,12 @@ def test_api_and_pr_lifecycle(host):
     assert h.accept(h.api()) == {"created": False, "run_id": first["run_id"]}
     assert ingress.handler(h.api(commit_hash="f" * 40), None)["statusCode"] == 409
     h.run("pulumi apply " + FOLDER, "failed")
+    assert "pulumi plan " + FOLDER in h.comments[-1]
     plan = h.run("pulumi plan pipeline demo")
     assert "update 1" in h.comments[-1] and OTHER in h.comments[-1]
+    assert "recorded state" in h.comments[-1] and "no saved plan" in h.comments[-1]
     intent = h.run("pulumi apply pipeline demo step 1")
+    assert "no saved plan" in h.comments[-1]
     token = h.token()
     record = h.db.get("intent#" + token)
     assert record["source_run_id"] == plan["run_id"] and record["used"] is False
@@ -39,6 +42,7 @@ def test_api_and_pr_lifecycle(host):
     assert confirmed["step_index"] == 1 and "pipeline_step" not in confirmed
     assert h.db.get("intent#" + token)["used"] is True
     h.run("pulumi apply confirm " + token, "failed")
+    assert "already used" in h.comments[-1] and "resubmit" in h.comments[-1]
     h.run(h.api("report"))
     drift = h.run(h.api("drift"))
     assert h.row["drift_detected"] and drift["drift_detected"]
@@ -146,7 +150,7 @@ def test_closed_pr_replay_never_consumes_confirmation(host):
         result = ingress.handler(event, None)
         assert result["statusCode"] == 200
         assert json.loads(result["body"])["reason"] == "pull_request_not_open"
-    assert len(host.comments) == 3 and "closed" in host.comments[-1]
+    assert len(host.comments) == 4 and "closed" in host.comments[-1]
     host.pr_state = "open"
     assert ingress.handler(event, None)["statusCode"] == 409
     assert not host.db.get("intent#" + token)["used"]
@@ -158,7 +162,7 @@ def test_no_rejection_after_accepted_delivery(host):
     host.run(event)
     host.pr_state = "closed"
     ingress.handler(event, None)
-    assert len(host.comments) == 1
+    assert len(host.comments) == 2
 
 
 def test_comment_created_while_closed_is_ignored_after_reopen(host):
@@ -247,6 +251,86 @@ def test_confirmation_examples_never_consume_a_token(host):
     assert host.mutations == [("pulumistate/settings", "destroy")]
 
 
+@pytest.mark.parametrize("action", ["plan", "plan --destroy", "drift", "report"])
+def test_read_accepted_before_submission(host, action):
+    event = host.hook(f"pulumi {action} {FOLDER}")
+    host.run_id = host.accept(event)["run_id"]
+    host.step("prepare")
+    assert not host.accept(event)["created"]
+    run = host.db.get("run#" + host.run_id)
+    workflow.acknowledge(host.db, github.GitHub(host.settings), run)
+    (notice,) = host.comments
+    assert host.run_id in notice and "accepted" in notice and action in notice
+    assert not host.requests
+
+
+@pytest.mark.parametrize(
+    "error,label",
+    [
+        (Failure("pulumi up exited 1"), "Pulumi update failed"),
+        (Failure("pulumi preview exited 1 (access denied)"), "access denied"),
+        (Failure("private-output"), "Pulumi job failed"),
+        (RuntimeError("private-output"), "Pulumi job failed"),
+    ],
+)
+def test_worker_publishes_only_fixed_reasons(monkeypatch, capsys, error, label):
+    from openci_pulumi.results import MARKER
+
+    def fail():
+        raise error
+
+    monkeypatch.setattr(worker, "run", fail)
+    assert worker.main() == 1
+    captured = capsys.readouterr()
+    assert captured.out == MARKER + json.dumps({"error": label}) + "\n"
+    assert not captured.err
+
+
+@pytest.mark.parametrize("action,seconds,folder", [("apply", 15, FOLDER), ("destroy", 60, OTHER)])
+def test_confirmation_notice_once_even_if_response_lost(host, monkeypatch, action, seconds, folder):
+    h = host
+    h.run("pulumi plan " + ("--destroy " if action == "destroy" else "") + "pipeline demo")
+    h.run(f"pulumi {action} pipeline demo step 1")
+    token = h.token()
+    event = h.hook(f"pulumi {action} confirm {token}")
+    h.run_id = h.accept(event)["run_id"]
+
+    def lost_response(self, pr, text):
+        h.comments.append(text)
+        raise OSError("sensitive-output")
+
+    before = len(h.comments)
+    with monkeypatch.context() as patch:
+        patch.setattr(github.GitHub, "comment", lost_response)
+        assert h.step("prepare")["wait"] == seconds + 1
+    assert h.db.get("intent#" + token)["consumer"] == h.run_id
+    assert not h.accept(event)["created"] and len(h.requests) == 2
+    (notice,) = h.comments[before:]
+    assert h.run_id in notice and token not in notice and folder in notice
+    assert f"{seconds} seconds" in notice and "stop" in notice and "accepted" in notice
+    h.now += seconds + 1
+    assert h.step("submit", folder=folder)["pending"]
+    h.engine(h.requests[-1])
+    for _ in range(2):
+        assert not h.step("poll", folder=folder)["pending"]
+    h.step("finish")
+    h.step("finish")
+    assert len(h.comments) == before + 2 and "succeeded" in h.comments[-1]
+    assert len(h.mutations) == 1 and "sensitive-output" not in str(h.db.table.scan())
+
+
+def test_moved_head_identifies_correctly_bound_token_only(host):
+    h = host
+    two_targets(h)
+    token = h.token()
+    h.head = h.source_sha = "b" * 40
+    h.run("pulumi destroy confirm " + token, "failed")
+    assert "Wrong token" in h.comments[-1] and "demo" not in h.comments[-1]
+    h.run("pulumi apply confirm " + token, "failed")
+    assert "Head moved" in h.comments[-1] and "pulumi plan pipeline demo" in h.comments[-1]
+    assert not h.db.get("intent#" + token)["used"] and not h.mutations
+
+
 def test_after_grace_head_recheck(host):
     h = host
     h.run("pulumi plan " + FOLDER)
@@ -257,10 +341,12 @@ def test_after_grace_head_recheck(host):
     assert prepared["wait"] >= 15
     h.now += prepared["wait"]
     h.head = "b" * 40
+    h.approved = False
     assert not h.step("submit", folder=FOLDER)["pending"]
     h.step("finish")
     assert h.db.get("run#" + h.run_id)["status"] == "failed"
     assert h.db.get("intent#" + token)["used"] is True
+    assert "Head moved" in h.comments[-1] and "pulumi plan " + FOLDER in h.comments[-1]
     assert not h.mutations
 
 
@@ -269,9 +355,11 @@ def test_gates(host):
     h.run("pulumi plan pipeline demo")
     h.approved = False
     h.run("pulumi apply pipeline demo", "failed")
+    assert "reviewer" in h.comments[-1] and "locks" not in h.comments[-1]
     h.approved = True
     h.settings["enable_apply"] = False
     h.run("pulumi apply pipeline demo", "failed")
+    assert "enable_apply" in h.comments[-1] and "locks" not in h.comments[-1]
     h.settings["enable_apply"] = True
     h.run("pulumi apply pipeline demo")
     token = h.token()
@@ -281,6 +369,7 @@ def test_gates(host):
     h.overrides.clear()
     h.now += 610
     h.run("pulumi apply confirm " + token, "failed")
+    assert "expired" in h.comments[-1] and "pulumi apply pipeline demo step 1" in h.comments[-1]
     assert not h.db.get("intent#" + token)["used"]
 
 
@@ -315,14 +404,23 @@ def test_two_checkpoint_pipeline_and_reverse_delete(host):
         ("destroy", "pulumi plan --destroy pipeline demo", ["pulumistate/settings", IDENTITY]),
     ]:
         h.run(command)
-        h.run(f"pulumi {action} pipeline demo step 2", "failed")
-        h.run(f"pulumi {action} pipeline demo step 1")
+        first = f"pulumi {action} pipeline demo step 1"
+        second = f"pulumi {action} pipeline demo step 2"
+        assert first in h.comments[-1]
+        folders = [FOLDER, OTHER] if action == "apply" else [OTHER, FOLDER]
+        assert h.comments[-1].index(folders[0]) < h.comments[-1].index(folders[1])
+        h.run(second, "failed")
+        assert command in h.comments[-1] and first in h.comments[-1]
+        h.run(first)
         h.run(f"pulumi {action} confirm " + h.token())
         assert h.mutations[-1] == (expected[0], action)
-        h.run(f"pulumi {action} pipeline demo step 2", "failed")
+        assert h.comments[-1].index(command) < h.comments[-1].index(second)
+        h.run(second, "failed")
+        assert command in h.comments[-1]
         h.now += 2
         h.run(command)
-        h.run(f"pulumi {action} pipeline demo step 2")
+        assert second in h.comments[-1]
+        h.run(second)
         h.run(f"pulumi {action} confirm " + h.token())
         assert h.mutations[-1] == (expected[1], action)
     assert len(h.mutations) == 4 and h.now >= 150
@@ -336,10 +434,12 @@ def test_supersession_and_target_lock(host):
     h.run("pulumi apply " + FOLDER)
     fresh = h.token()
     h.run("pulumi apply confirm " + old, "failed")
+    assert "superseded" in h.comments[-1] and "latest" in h.comments[-1]
     h.run_id = h.accept(h.hook("pulumi apply confirm " + fresh))["run_id"]
     assert h.step("prepare")["wait"] >= 15
     owner = h.run_id
     h.run("pulumi plan " + FOLDER, "failed")
+    assert "Do not" in h.comments[-1] and "lock" in h.comments[-1]
     assert h.db.get("stack#" + IDENTITY)["owner"] == owner
     assert not h.mutations
 
@@ -632,7 +732,8 @@ def test_controller_abort_notifies_once_after_cleanup(host, monkeypatch):
     monkeypatch.setattr(github.GitHub, "comment", observe)
     host.step("abort")
     host.step("abort")
-    (reply,) = host.comments
+    notice, reply = host.comments
+    assert "accepted" in notice
     assert "infrastructure_error" in reply and host.run_id in reply
     assert not host.requests
 
@@ -645,7 +746,7 @@ def test_abort_with_unavailable_registration_keeps_pending_lock(host):
     host.step("abort")
     assert host.db.get("run#" + host.run_id)["status"] == "infrastructure_error"
     assert host.db.get("stack#" + IDENTITY)["owner"] == host.run_id
-    assert not host.comments
+    assert len(host.comments) == 1 and "accepted" in host.comments[0]
 
 
 @pytest.mark.parametrize("action", ["plan", "apply"])
@@ -951,6 +1052,7 @@ def test_explicit_read_batch_failure_and_drift(host):
     host.fail.add(IDENTITY)
     run = host.run(f"pulumi drift {FOLDER},{OTHER}", "failed")
     assert run["drift_detected"] is True
+    assert "unknown" in host.comments[-1] and "clean" not in host.comments[-1]
     assert host.row["status"] == "failed" and "drift_detected" not in host.row
     assert host.db.get(run["pk"], folder_key(OTHER))["status"] == "succeeded"
     assert "sensitive-output" not in str([host.comments, host.db.table.scan()])
@@ -1067,10 +1169,12 @@ def test_revalidate_permissions_and_gates(host):
     h.run("pulumi plan pipeline demo")
     h.target["apply"] = False
     h.run("pulumi apply pipeline demo", "failed")
+    assert FOLDER in h.comments[-1] and "target" in h.comments[-1]
     h.target["apply"] = True
     h.overrides[OTHER + "/.openci_pulumi/config.yaml"] = "apply: {allow: false}"
     h.run("pulumi plan pipeline demo")
     h.run("pulumi apply pipeline demo", "failed")
+    assert OTHER in h.comments[-1] and "apply.allow" in h.comments[-1]
     h.overrides.clear()
     two_targets(h)
     h.run_id = h.accept(h.hook("pulumi apply confirm " + h.token()))["run_id"]
@@ -1188,6 +1292,7 @@ def test_engine_fallback_keeps_uncertain_mutation_locked(host):
     assert h.db.get("stack#" + IDENTITY)["owner"] == h.run_id
     assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
     assert "sensitive-output" not in str([h.comments, h.db.table.scan()])
+    assert "Do not" in h.comments[-1] and "resubmit" in h.comments[-1] and "lock" in h.comments[-1]
 
 
 def test_confirmation_cannot_change_pipeline_or_skip_wait(host):

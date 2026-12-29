@@ -152,6 +152,13 @@ inline code and unrelated comments are ignored silently. Use the token returned
 by the intent instead of the placeholder. Check each terminal result before
 continuing.
 
+After preparing a read or consuming a confirmation, the controller tries
+to post the run ID and commit before dispatch. For a confirmation it also
+names the folder and the grace period. The run ID is the Step Functions
+execution name. An operator can stop that execution during grace. Delivery
+can be delayed or fail, so check the execution and registry before acting
+on a missing or late reply. An accepted command can still fail its checks.
+
 ```text
 pulumi plan examples/messages
 pulumi apply examples/messages
@@ -215,6 +222,13 @@ with matching retained terminal run and folder evidence, head, PR, action,
 pipeline digest, position, input pin, state digest and predecessor IDs. A
 replacement, opposite mutation or expired history invalidates later progress.
 Restart at step 1 after a new preview if necessary.
+
+For the demo, apply changes `examples/messages` first and `examples/settings`
+second. Destroy starts with `examples/settings`. Use the step numbers in the
+current preview. A folder preview or an API run cannot replace the full PR
+preview between steps. If the head moved, preview the new commit and obtain
+any required approval again. If only the token expired, request a new one
+while the preview is still current.
 
 ### What authorizes a change
 
@@ -285,6 +299,13 @@ counts and grouped step types. Only registered public types are named. Other
 types are grouped as `other`. An unchanged step can be absent. Inspect the
 pinned source for resource details. Raw inputs, names, values, outputs,
 diagnostics, environment and exported state stay out of comments and registry.
+The worker reports fixed failure categories. For a preview or update failure,
+inspect the pinned `__main__.py` for syntax errors, unavailable imports and
+provider calls. Reproduce with the pinned dependencies in an isolated test
+stack. The PR and engine result omit the Python traceback. Check for partial
+changes after an update failure. A failed drift check leaves drift unknown
+for that folder.
+
 This is a generic AWS resource inventory. The standalone SQS URL and Purpose
 checks still belong to the original trial.
 
@@ -325,8 +346,9 @@ Use consistent reads for the actual run and folder rows.
   include `pipeline_step`. Successful confirmations add `pipeline`,
   `step_index` and `step_count` without `pipeline_step`.
   Rejected comments reserve the same key with `reply_claimed` and no run ID,
-  status or index entry. A separate `summary` sort key reserves the terminal
-  PR reply. Both reservations use the run retention period.
+  status or index entry. Separate `progress` and `summary` sort keys reserve
+  the acceptance and terminal PR replies. Each reservation lasts for the run
+  retention period. The controller never retries a lost progress POST.
 * API acceptance writes the key reservation and run metadata together. The
   original deterministic request key now holds `api_run_id`. Earlier runs at
   that key remain replayable until expiry. Use the returned run ID for lookups.
@@ -392,9 +414,21 @@ be absent. Check the registry even if an earlier success comment appeared
 before a terminal write failed. The separate EventBridge finalizer has only
 registry access and sends no PR notification.
 
-If interrupted, stop further changes. Examine the run, folder row, engine
-execution ID, done object, CodeBuild status, locks, original stack export,
-pending operations and live AWS resources. Keep raw evidence private.
+### If a run stalls or the target stays busy
+
+Stop further changes. Do not resubmit. For a missing result or `Target busy`,
+use consistent registry reads to trace the lock, including for read jobs.
+
+1. Match the PR run ID to `run#<run_id>/meta` and the named controller execution.
+   For the affected folder, look up `stack#<identities[folder]>/meta`. If it has
+   an `owner`, follow **that** run ID. A refused command can have a different ID.
+   Stack locks have no TTL.
+2. Check the owner's folder row for `dispatch_possible`. Match `execution_id` to
+   the engine execution, CodeBuild status and `s3://<done>/<execution_id>/done`.
+   A missing acknowledgement or result cannot rule out execution.
+3. Compare the original stack export, current checkpoint, pending operations,
+   Pulumi backend locks and live AWS resources. Keep raw evidence private.
+
 A scoped EventBridge rule handles stopped, timed-out or failed outer executions.
 It preserves terminal results and releases only undispatched or settled targets.
 The controller records `dispatch_possible` before sending. An exact init-job
@@ -406,8 +440,10 @@ Stopping the outer workflow does **not** cancel an engine job.
 Never redrive a mutation, clear a live lock or initialize over an existing stack.
 Confirm that controller and engine have stopped. Reconcile any partial changes
 and stale Pulumi lock under operator control. Only then conditionally remove
-the exact DynamoDB owner with a revision check and increment. A new preview
-and confirmation are required. No automatic takeover, mutation retry, repair or rollback
-is provided. Investigate stuck accepted runs against the named workflow before
+the exact DynamoDB owner with a revision check and increment. If the owner or
+revision changed, stop and investigate again. Preserve the stack row and
+checkpoint history. A change requires a fresh full PR preview and confirmation.
+There is no automatic takeover, mutation retry, repair or rollback.
+Investigate stuck accepted runs against the named workflow before
 resubmitting the same API request. Review retained state and the retained table
 separately when removing infrastructure.

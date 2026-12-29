@@ -12,7 +12,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from ..results import Failure, require
 from . import gates, transport
 from .engine import ResourceRefused
-from .evidence import BINDING
+from .evidence import BINDING, COMMAND_ERRORS
 from .github import GitHub
 from .registry import Registry, folder_key, registration
 
@@ -25,10 +25,12 @@ def verify(git, run):
         "Registration changed",
     )
     if run["ingress_source"] == "github":
-        sha = git.head(
-            run["notification_target"]["pr_number"], run["actor"], approval=run["action"] in gates.GRACE
+        git.head(
+            run["notification_target"]["pr_number"],
+            run["actor"],
+            approval=run["action"] in gates.GRACE,
+            expected_sha=run["commit_hash"],
         )
-        require(sha == run["commit_hash"], "Head moved")
     else:
         require(
             run["ingress_source"] == "api"
@@ -97,10 +99,30 @@ def check_mutation(db, git, run, intent, consume, configs=None):
     return folder, configs[folder], targets[folder]
 
 
+def acknowledge(db, git, run):
+    action = run["action"]
+    label = "plan --destroy" if action == "plan_destroy" else action
+    text = f"openci-pulumi **{label} accepted** · run `{run['run_id']}` at `{run['commit_hash']}`."
+    if "confirm" in run:
+        text += (
+            f" Confirmation received for `{run['jobs'][0]}`. Waiting at least {gates.GRACE[action]} seconds "
+            "before dispatch. An operator can stop this Step Functions run during grace."
+        )
+    try:
+        if db.claim_reply(run["pk"], "progress"):
+            git.comment(run["notification_target"]["pr_number"], text)
+    except Exception:
+        # A lost progress reply must never cause a second POST or change dispatch.
+        logging.warning("Could not acknowledge run %s", run["run_id"])
+
+
 def prepare(db, git, run):
     require(run["status"] == "accepted", "Already started")
     verify(git, run)
     intent = gates.token_record(db, run) if "confirm" in run else None
+    if intent:
+        # Dispatch invalidates the plan. Don't tell a second consumer to replan.
+        require(intent["used"] is False, gates.USED_TOKEN)
     names, checkpoint = gates.selection(git, run, intent)
     require(all(name in git.settings["targets"] for name in names), "Unregistered folder")
     identities = {name: git.settings["targets"][name]["identity"] for name in names}
@@ -124,6 +146,8 @@ def prepare(db, git, run):
             run.update(source_run_id=intent["source_run_id"])
     run.update(jobs=names)
     db.put(run)
+    if names and run["ingress_source"] == "github":
+        acknowledge(db, git, run)
     return {"run_id": run["run_id"], "folders": names, "wait": wait}
 
 
@@ -204,6 +228,51 @@ def poll(db, run, folder):
     return {"pending": False}
 
 
+def guidance(run, rows):
+    reasons = {run.get("reason"), *(row.get("reason") for row in rows)}
+    if run["status"] == "infrastructure_error" or reasons & {"Target busy", "stack locked", "Lock lost"}:
+        return (
+            "Check the owning run and engine job with an operator. "
+            "Do not resubmit or clear locks while the outcome is uncertain."
+        )
+    action = run["action"]
+    checkpoint = run.get("checkpoint") or {}
+    selection = checkpoint or run
+    if "confirm" in run and not checkpoint:
+        selection = {"folders": run.get("selection")}
+    if reasons & {
+        "Missing plan",
+        "No current PR plan",
+        "Expired plan",
+        "Partial plan",
+        "Plan superseded",
+        "Head moved",
+        "Replan after current checkpoints",
+        "Predecessor changed",
+        "Predecessor state changed",
+        "Changed pipeline",
+        "state changed",
+    }:
+        if not selection.get("pipeline") and not selection.get("folders"):
+            return "Preview the current head and request a new confirmation."
+        plan = gates.plan_command(action, selection)
+        advice = f"Run `{plan}` on this PR and review the fresh preview."
+        if checkpoint.get("step_index", 1) > 1:
+            first = gates.request_command(action, dict(checkpoint, step_index=1))
+            advice += f" If earlier checkpoints are missing or invalid, restart with `{first}`."
+        return advice
+    if reasons.intersection(COMMAND_ERRORS.values()):
+        advice = "Check `__main__.py` at this commit for syntax, imports and provider errors."
+        if action == "apply":
+            advice += " Reconcile any partial changes first."
+        return advice + " Reproduce privately in an isolated preview."
+    if action in gates.GRACE and any(row.get("dispatch_possible") for row in rows):
+        return "Check for partial changes and reconcile state before a new preview."
+    if "Engine job failed" in reasons or "Pulumi job failed" in reasons:
+        return "Check the engine job, pinned dependencies and stack setup privately."
+    return ""
+
+
 def summary(run, rows):
     action = run["action"]
     text = f"openci-pulumi **{action} {run['status']}** · `{run['run_id']}` at `{run['commit_hash']}`"
@@ -220,14 +289,20 @@ def summary(run, rows):
             for item in row["review"]:
                 text += f"\n- {item['op']} {item['count']} × `{item['type']}`"
     if run["status"] != "succeeded":
-        reason = run.get("reason", "Check the run and engine result")
-        return text + f"\n\n{reason}. Inspect state and locks before a fresh preview."
+        if run.get("reason"):
+            text += f"\n\n{run['reason']}."
+        if action == "drift":
+            text += "\n\nDrift is unknown for failed or unfinished folders."
+        advice = guidance(run, rows)
+        return text + (f"\n\n{advice}" if advice else "")
     pipeline = run.get("pipeline")
     if action in ("plan", "plan_destroy"):
         verb = "apply" if action == "plan" else "destroy"
-        text += "\n\nReview the pinned Python and preview before requesting a change."
+        text += f"\n\nReview the pinned Python and preview against recorded state. {gates.PREVIEW_LIMIT[verb]}"
         if pipeline:
-            text += f" Use `pulumi {verb} pipeline {pipeline} step N` for the next checkpoint."
+            text += " Request only the next step. Replan the full pipeline between steps."
+            for position, row in enumerate(rows, 1):
+                text += f"\n- `{row['folder']}` · `pulumi {verb} pipeline {pipeline} step {position}`"
         else:
             text += " Request one folder with " + " or ".join(
                 f"`pulumi {verb} {row['folder']}`" for row in rows
@@ -236,11 +311,13 @@ def summary(run, rows):
         step = run["step_index"]
         text += f"\n\nCheckpoint {step}/{run['step_count']} complete."
         if step < run["step_count"]:
-            plan = "plan" if action == "apply" else "plan --destroy"
+            plan = gates.plan_command(action, run)
             text += (
-                f" Refresh with `pulumi {plan} pipeline {pipeline}`, then review before "
+                f" Wait until the next second. Run `{plan}` and review all folders before "
                 f"`pulumi {action} pipeline {pipeline} step {step + 1}`."
             )
+    elif action == "drift":
+        text += "\n\nRefresh preview only. No drift was repaired."
     return text
 
 
