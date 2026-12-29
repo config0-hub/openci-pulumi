@@ -24,6 +24,53 @@ async function check(browser,mobile){
   }
   const loc=s=>page.locator(s)
   const click=s=>loc(s).first().click()
+  if(process.argv[3]==='history'){
+    const [duplicate,...destroy]=process.argv.slice(4)
+    if(mobile)await page.setViewportSize({width:430,height:800})
+    await page.goto(base)
+    const open=id=>click('[data-key="'+id+'"] .open')
+    await open(duplicate)
+    assert.equal(await loc('.detailtitle h1').innerText(),'Apply')
+    for(const text of [await loc('.detail').innerText(),await loc('.next button').getAttribute('data-copy')]){
+      assert.match(text,/Token already used\. Do not resubmit\. Check the previous run\./)
+      assert.doesNotMatch(text,/Apply · Apply/)
+    }
+    for(const id of destroy){
+      await click('#back')
+      await open(id)
+      assert.equal(await loc('.next p').first().innerText(),'Destroy checks state and runs with no saved plan. Retained resources can remain.')
+    }
+    await click('nav a[href$=drift]')
+    await click('tbody .open')
+    await click('[data-pane=history]')
+    await loc('.history').waitFor()
+    assert.equal(await loc('.hist-row').count(),17)
+    await shot('long-history')
+    assert(await loc('.hist-latest').evaluateAll(labels=>labels.every(label=>{
+      const range=document.createRange()
+      range.selectNodeContents(label)
+      const flags=label.parentElement.querySelector('.hist-flags .status').getBoundingClientRect()
+      return [...range.getClientRects()].every(r=>r.right<=flags.left||r.bottom<=flags.top||r.top>=flags.bottom)
+    })),'Stack labels overlap results')
+    const oldest=loc('.hist-row').last()
+    await oldest.scrollIntoViewIfNeeded()
+    const position=await page.evaluate(()=>scrollY)
+    assert(position>0)
+    await oldest.click()
+    await loc('.evidence').waitFor()
+    await page.goBack()
+    await loc('.history').waitFor()
+    assert.equal(await page.evaluate(()=>scrollY),position)
+    for(const pane of ['history','record']){
+      if(pane==='record')await click('[data-pane=record]')
+      await Promise.all([page.waitForResponse(r=>r.url()===base+'api/runs'),click('[data-act=refresh]')])
+      await loc('[data-act=refresh]:enabled').waitFor()
+      assert.equal(await loc('[data-pane][aria-pressed=true]').getAttribute('data-pane'),pane)
+    }
+    assert.deepEqual(errors,[])
+    await page.close()
+    return
+  }
   if(process.argv[3]==='recovery'){
     const [apply,pipeline,busy,abort,failed]=process.argv.slice(4)
     await page.goto(base)

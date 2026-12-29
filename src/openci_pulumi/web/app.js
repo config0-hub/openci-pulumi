@@ -11,12 +11,16 @@ function revealRow(link){
   if(bounds.top<visibleTop+8)scrollRoot.scrollTop+=Math.floor(bounds.top-visibleTop-8)
   else if(bounds.bottom>bottom-8)scrollRoot.scrollTop+=Math.ceil(bounds.bottom-bottom+8)
 }
+function rememberDetail(){
+  const pane=$('[data-pane][aria-pressed=true]')
+  if(pane)history.replaceState({pane:pane.dataset.pane,scroll:scrollRoot.scrollTop},'')
+}
 function route(initialLoad=false){
   const [,,v,id]=location.hash.split('/')
   view=v==='drift'?'drift':'runs'
   state=states[view]??=initial()
   current=records.get(id)
-  document.title=`${current?current.verb+' · '+current.target:isDrift()?'Drift':'Runs'} — OpenCI Pulumi`
+  document.title=`${current?current.verb+(current.folders.length||current.pipeline?' · '+current.target:''):isDrift()?'Drift':'Runs'} — OpenCI Pulumi`
   if(dialog.open)dialog.close()
   disconnectMap()
   mast()
@@ -30,13 +34,14 @@ function route(initialLoad=false){
   const remembered=!current&&state.last&&(
     (state.lastCheck&&$(`[data-check="${state.lastCheck}"]`))||$(`[data-id="${state.last}"]:not([hidden] *)`)
   )
-  scrollRoot.scrollTop=current?0:state.scroll
+  scrollRoot.scrollTop=current?history.state?.scroll||0:state.scroll
   if(!initialLoad)(remembered||$('#content')).focus({preventScroll:true})
   if(remembered)revealRow(remembered)
 }
 async function refresh(){
   if(loading)return
-  if(!current&&snapshot)state.scroll=scrollRoot.scrollTop
+  if(current)rememberDetail()
+  else if(snapshot)state.scroll=scrollRoot.scrollTop
   loading=true
   error=''
   route(true)
@@ -98,6 +103,7 @@ document.addEventListener('click',e=>{
   if(e.target===dialog&&e.target.closest('dialog')){ const b=dialog.getBoundingClientRect();if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom)dialog.close();return }
   if(a?.classList.contains('skip')){e.preventDefault();$('#content').focus();return}
   const tr=e.target.closest('[data-key]')
+  if(current&&a)rememberDetail()
   if(!current&&a){
     state.scroll=scrollRoot.scrollTop
     if(tr){

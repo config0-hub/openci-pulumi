@@ -14,6 +14,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from .hosted import evidence
 from .hosted.engine import FINALIZER_ERRORS
+from .hosted.gates import USED_TOKEN
 from .hosted.github import folders, path
 from .hosted.registry import STATUS_RANK, folder_key
 from .results import Failure
@@ -154,6 +155,8 @@ def run_view(table, run, now):
         # Prepare locks the whole selection before narrowing jobs to one checkpoint.
         if len(run.get("selection", [])) > 1:
             result["selection"] = folders(run["selection"])
+    elif run.get("reason") == USED_TOKEN:
+        result["reason"] = USED_TOKEN
     if action == "drift" and type(run.get("drift_detected")) is bool:
         result["drift"] = run["drift_detected"]
     if pipeline:

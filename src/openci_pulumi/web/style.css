@@ -716,7 +716,7 @@ dialog .sectionhead{padding-block:12px;position:sticky;top:0;background:var(--pa
  .hist-flags{display:flex;gap:6px;grid-area:2/1/3/5}
  .hist-row:has(.hist-latest) .hist-flags{grid-area:2/3/3/5;justify-content:flex-end}
 }
-@media (max-width:420px){
+@media (max-width:760px){
  .hist-row:has(.hist-latest) .hist-flags{grid-area:3/1/4/5;justify-content:flex-start}
  .hist-latest{grid-column:1/-1}
 }

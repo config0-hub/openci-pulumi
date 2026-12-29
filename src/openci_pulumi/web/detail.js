@@ -16,19 +16,21 @@ function detail(r){
   const historical=historicalCheck(r)
   const account=r.folders.find(f=>f.account)?.account
   const busy=busyLabel(r)
-  const warning=busy||(r.uncertain?'Job outcome uncertain':'')
+  const used=r.reason==='Token already used. Do not resubmit. Check the previous run'
+  const warning=used?'Confirmation failed':busy||(r.uncertain?'Job outcome uncertain':'')
   const pipeline=r.pipeline?'Pipeline '+r.pipeline+(r.step?', step '+r.step:'')+'. ':''
   const selection=r.selection?pipeline+'Selected folders: '+r.selection.join(', ')+'. The run does not identify the busy target. ':''
-  const guidance=busy?
+  const guidance=used?r.reason+'.':busy?
     selection+'Check the owning run and engine job with an operator. Do not resubmit or clear locks while the outcome is uncertain.':
     'Do not resubmit or clear locks. Ask an operator to check the owning run and engine job and reconcile the outcome before continuing.'
-  const summary=[r.repo+' '+sourceLabel(r),r.verb+' · '+r.target+stackLabel(r)+' · '+runDate(r),
+  const target=r.folders.length||r.pipeline?r.target:''
+  const summary=[r.repo+' '+sourceLabel(r),r.verb+(target?' · '+target+stackLabel(r):'')+' · '+runDate(r),
     historical?'Historical check':'',r.finding,r.key!==r.id?'Folder: '+r.execution:'','Run: '+r.status,warning,warning?guidance:'',r.sha,r.id].filter(Boolean).join('\n')
   $('#content').innerHTML=`<article class="frame detail">
    <div class="crumb"><a class="link" href="${url()}" id="back">${ico('arrow-left',16)}Back to ${isDrift()?'Drift':'Runs'}</a>
     <span class="runid">Run ID <code title="${r.id}">${r.id.slice(0,8)}…${r.id.slice(-6)}</code>${copy(r.id,'run ID')}</span></div>
    <div class="detailtitle">
-    ${rowIcon(r)}<h1>${r.verb}<span class="divide">/</span>${esc(r.target)}</h1>
+    ${rowIcon(r)}<h1>${r.verb}${target?`<span class="divide">/</span>${esc(target)}`:''}</h1>
     <div class="verdict${historical?' past-result':''}">${historical?'<span class="selection-age">Historical check</span>':''}${pair(r)}</div>
     <div class="runwhen">${ico('clock-3')}${runDate(r)}</div>
    </div>
@@ -52,12 +54,15 @@ function detail(r){
       <ol><li class="ok">${ico('check')}<div>Accepted</div><time>${clock(r.time)}</time></li>
       <li class="${direction[execution(r.status)]}">${ico('clock-3')}<div>Run status<code>${esc(r.status)}</code></div><time>${clock(r.updated*1000)}</time></li></ol></section>
       <section class="panel next"><h2>Review on GitHub</h2>
-      <p>${r.drift?'Refresh previews never repair drift. Investigate unknown or changed results before requesting a change.':'Apply runs Python again without a saved plan. Actual changes can differ.'}</p>
+      <p>${r.drift?'Refresh previews never repair drift. Investigate unknown or changed results before requesting a change.':
+        ['plan_destroy','destroy'].includes(r.action)?'Destroy checks state and runs with no saved plan. Retained resources can remain.':
+        'Apply runs Python again without a saved plan. Actual changes can differ.'}</p>
       <p>Review the pinned commit. Approvals and separate confirmations stay on the pull request.</p>
       <button class="link" data-copy="${esc(summary)}">${ico('copy',15)}Copy review summary</button></section>
     </aside>
    </div></article>`
-  showPane('evidence')
+  const pane=history.state?.pane
+  showPane(pane==='record'||(pane==='history'&&r.identity)?pane:'evidence')
 }
 function showPane(key){
   document.querySelectorAll('[data-pane]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.pane===key))

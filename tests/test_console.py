@@ -382,3 +382,25 @@ def test_browser_recovery(console, host):
     host.step("abort")
     ids = [apply, pipeline["run_id"], busy["run_id"], host.run_id, failed["run_id"]]
     subprocess.run(["node", "tests/console.cjs", console, "recovery", *ids], check=True, timeout=90)
+
+
+@pytest.mark.skipif(not os.getenv("PLAYWRIGHT_PATH"), reason="Optional Chrome interaction checks")
+def test_browser_history_and_confirmations(console, host):
+    host.now = -600
+    host.target["stack"] = "notification-delivery-production-us-east-1"
+    for _ in range(13):
+        host.run("pulumi drift " + FOLDER)
+        host.now += 10
+    plan = host.run("pulumi plan --destroy pipeline demo")
+    request = host.run("pulumi destroy pipeline demo step 1")
+    destroy = host.run("pulumi destroy confirm " + host.token())
+    host.now += 10
+    submit_change(host, "apply")
+    token = host.db.get("run#" + host.run_id)["confirm"]
+    assert host.step("submit", folder=FOLDER)["pending"]
+    host.step("abort")
+    host.head = host.source_sha = "b" * 40
+    duplicate = host.run("pulumi apply confirm " + token, "failed")
+    assert token not in get(console).text
+    ids = [run["run_id"] for run in (duplicate, plan, request, destroy)]
+    subprocess.run(["node", "tests/console.cjs", console, "history", *ids], check=True, timeout=90)
