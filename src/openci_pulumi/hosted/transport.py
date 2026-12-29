@@ -26,7 +26,7 @@ from .engine import (
 from .evidence import ERRORS, MUTATIONS, validate
 
 
-def inspection_session(job):
+def inspection_session(job, targets=()):
     """Intersect role grants with AWS inspection plus this backend's native locks."""
     identity = job["identity"]
     bucket = "arn:aws:s3:::" + identity.split("/")[0]
@@ -40,11 +40,6 @@ def inspection_session(job):
         {"Effect": "Allow", "Action": "kms:Decrypt", "Resource": "*"},
         {"Effect": "Allow", "Action": ["s3:PutObject", "s3:DeleteObject"], "Resource": locks},
         {"Effect": "Deny", "Action": ["s3:Put*", "s3:Delete*"], "NotResource": locks},
-        {
-            "Effect": "Deny",
-            "Action": ["s3:GetObject", "s3:GetObjectVersion"],
-            "NotResource": backend + "/*",
-        },
         # ReadOnlyAccess includes receiving messages, which changes queue visibility.
         {"Effect": "Deny", "Action": "sqs:ReceiveMessage", "Resource": "*"},
         {
@@ -57,10 +52,27 @@ def inspection_session(job):
         {**generate, "Effect": "Deny", "Condition": {"StringNotEquals": via}},
         {**generate, "Effect": "Deny", "Condition": {"StringNotLike": context}},
     ]
-    return {
-        "PolicyArns": [{"arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}],
-        "Policy": json.dumps({"Version": "2012-10-17", "Statement": statements}, separators=(",", ":")),
-    }
+    # HeadObject needs GetObject. Keep the deny inside the dedicated bucket.
+    # Group siblings by the first character differing from our prefix, including
+    # its trailing slash so that e.g. "app" and "app2" stay separate.
+    siblings = set()
+    for target in targets:
+        if target["identity"] != identity:
+            other = target["identity"] + "/"
+            common = os.path.commonprefix([identity + "/", other])
+            siblings.add("arn:aws:s3:::" + other[: len(common) + 1] + "*")
+    managed = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+
+    def policy():
+        return json.dumps({"Version": "2012-10-17", "Statement": statements}, separators=(",", ":"))
+
+    if siblings:
+        reads = {"Effect": "Deny", "Action": ["s3:GetObject", "s3:GetObjectVersion"]}
+        statements.append({**reads, "Resource": sorted(siblings)})
+        if len(policy()) + len(managed) > 2048:
+            # Never truncate the deny list. Retain the narrower backend-only scope.
+            statements[-1] = {**reads, "NotResource": backend + "/*"}
+    return {"PolicyArns": [{"arn": managed}], "Policy": policy()}
 
 
 def target_session(settings, job):
@@ -87,7 +99,7 @@ def credentials(settings, job, timeout):
         "Invalid session",
     )
     role, expected = target_session(settings, job)
-    policy = {} if job["action"] in MUTATIONS else inspection_session(job)
+    policy = {} if job["action"] in MUTATIONS else inspection_session(job, settings["targets"].values())
     session = boto3.client("sts").assume_role(
         RoleArn=role,
         RoleSessionName=job["execution_id"],

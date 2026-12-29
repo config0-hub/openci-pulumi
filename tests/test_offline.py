@@ -82,6 +82,51 @@ def trial(tmp_path_factory, aws):
     )
 
 
+@pytest.mark.parametrize("verb", ["drift", "plan"])
+def test_hosted_s3_workload_reads(trial, tmp_path, verb):
+    """Check the real provider's workload requests against the inspection session."""
+    from openci_pulumi.hosted.transport import inspection_session
+    from tests.test_hosted import session_allows, session_policy
+
+    runtime = trial.setup / ".runtime"
+    env = dict(
+        trial.env,
+        PULUMI_BACKEND_URL=BACKEND,
+        PULUMI_HOME=str(runtime / "home"),
+        PULUMI_PYTHON_CMD=str(runtime / "bin/python"),
+        PULUMI_SKIP_UPDATE_CHECK="true",
+        PULUMI_DISABLE_AUTOMATIC_PLUGIN_ACQUISITION="true",
+    )
+
+    def pulumi(*args):
+        execute([runtime / "bin/pulumi", *args, "--non-interactive"], tmp_path, env)
+
+    trial.s3.create_bucket(Bucket="app-workload")
+    (tmp_path / "Pulumi.yaml").write_text("name: objects\nruntime: python\n")
+    program = "import pulumi_aws as aws\n"
+    if verb == "drift":
+        program += (
+            'aws.s3.BucketObjectv2("index", bucket="app-workload", key="index.html", content="hello")'
+        )
+    else:
+        trial.s3.put_object(Bucket="app-workload", Key="index.html", Body=b"hello")
+        program += 'aws.s3.get_bucket_object(bucket="app-workload", key="index.html")'
+    (tmp_path / "__main__.py").write_text(program)
+    pulumi("stack", "init", verb, "--secrets-provider", trial.key)
+    if verb == "drift":
+        pulumi("up", "--yes", "--skip-preview", "--json")
+
+    job = dict(identity="pulumistate/trial", region=REGION, account=ACCOUNT, action=verb)
+    policy = session_policy(inspection_session(job))
+    start = len(trial.requests)
+    pulumi(*(["refresh", "--preview-only"] if verb == "drift" else ["preview"]), "--json")
+    path = "/app-workload/index.html"
+    methods = {method for method, key, _ in trial.requests[start:] if key == path}
+    assert methods == {"HEAD", "GET"}
+    # S3 requires GetObject for both HeadObject and GetObject.
+    assert session_allows(policy, "s3:GetObject", "arn:aws:s3:::" + path.lstrip("/"))
+
+
 def test_installed_lifecycle(trial):
     setup, job, env, key = trial.setup, trial.job, trial.env, trial.key
     denied, requests, s3, sqs = trial.denied, trial.requests, trial.s3, trial.sqs

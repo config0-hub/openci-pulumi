@@ -143,9 +143,18 @@ python3 -m zipfile -e dist/source.zip build/setup
    Both apply only to the assumed session. Existing role grants still limit
    provider inspection, including EC2 Describe calls for other projects.
    Check the managed policy and restrict the role's access to sensitive data.
-   The inline policy excludes SQS message receipt, limits S3 object downloads
-   to the selected backend and denies S3 puts and deletes outside
-   `s3://<registered bucket>/<prefix>/.pulumi/locks/*`.
+   The inline policy excludes SQS message receipt and denies S3 puts and
+   deletes outside `s3://<registered bucket>/<prefix>/.pulumi/locks/*`.
+   Workload buckets can retain role-authorized object and version reads.
+   The provider needs `s3:GetObject` even for [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)
+   during drift and preview lookups.
+
+   Keep the state bucket dedicated and both roles' state grants scoped to
+   the tagged prefix, including after retiring a stack. The session also
+   denies object and version reads under other registered prefixes, even
+   outside the selected pipeline. If the grouped prefixes would exceed the
+   STS session policy size limit, object reads remain restricted to the
+   selected backend. Check this limit for large registrations using S3 workloads.
 
    Inspection needs KMS decrypt for Pulumi secrets. If the bucket uses
    SSE-KMS, verify existing role and key grants for decrypt and

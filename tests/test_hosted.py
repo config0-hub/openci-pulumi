@@ -1050,6 +1050,8 @@ def session_allows(policy, action, resource, context=None):
 
 @pytest.mark.parametrize("action", ["plan", "plan --destroy", "drift", "report"])
 def test_swapped_roles_limit_actual_execute_grants(host, monkeypatch, action):
+    # Include a sibling outside the pipeline in the same dedicated bucket.
+    host.settings["targets"]["examples/other"] = dict(host.target, prefix="other")
     roles = host.settings["roles"]
     roles["preview"], roles["execute"] = roles["execute"], roles["preview"]
     monkeypatch.setenv("PREVIEW_ROLE_ARN", roles["preview"])
@@ -1072,6 +1074,7 @@ def test_swapped_roles_limit_actual_execute_grants(host, monkeypatch, action):
         policy = session_policy(session)
         bucket = "arn:aws:s3:::pulumistate"
         backend = f"{bucket}/{prefix}/.pulumi"
+        state_grants = []
         for stmt in shared + execute:
             condition = stmt.get("Condition", {}).get("StringEquals", {})
             if condition.get("aws:PrincipalTag/PulumiPrefix", prefix) != prefix:
@@ -1086,8 +1089,13 @@ def test_swapped_roles_limit_actual_execute_grants(host, monkeypatch, action):
                 resource = resource.replace("${!aws:PrincipalTag/PulumiPrefix}", prefix)
                 resource = resource.replace("*", "stacks/project/stack.json")
             actions = stmt["Action"]
+            if actions == "s3:GetObject":
+                state_grants.append(stmt["Resource"]["Sub"])
             for api in [actions] if isinstance(actions, str) else actions:
                 assert session_allows(policy, api, resource) is (stmt in shared), api
+        assert state_grants == [
+            "arn:aws:s3:::${StateBucket}/${!aws:PrincipalTag/PulumiPrefix}/.pulumi/*"
+        ]
         for api in ("s3:PutObject", "s3:DeleteObject"):
             assert session_allows(policy, api, backend + "/locks/organization/project/file.json")
             assert not session_allows(policy, api, bucket + "/other/.pulumi/locks/file.json")
@@ -1096,8 +1104,34 @@ def test_swapped_roles_limit_actual_execute_grants(host, monkeypatch, action):
             assert not session_allows(policy, api, "*")
         for api in ("ec2:DescribeInstances", "dynamodb:DescribeTable", "rds:DescribeDBInstances"):
             assert session_allows(policy, api, "*")
-        assert not session_allows(policy, "s3:GetObject", bucket + "/other/.pulumi/stacks/private")
+        for api in ("s3:GetObject", "s3:GetObjectVersion"):
+            assert session_allows(policy, api, "arn:aws:s3:::app-workload/index.html")
+            assert session_allows(policy, api, backend + "/stacks/project/stack.json")
+            for sibling in {"messages", "settings", "other"} - {prefix}:
+                assert not session_allows(policy, api, f"{bucket}/{sibling}/.pulumi/stacks/private")
         assert not session_allows(policy, "sqs:ReceiveMessage", "*")
+
+
+def test_sibling_state_isolation_with_many_long_prefixes():
+    job = dict(identity=IDENTITY, region=REGION, account=ACCOUNT)
+    bucket = "arn:aws:s3:::pulumistate"
+    prefixes = ["message", "messages2", *[f"project-{n}-" + "a" * 50 for n in range(40)]]
+    targets = [{"identity": "pulumistate/" + prefix} for prefix in prefixes]
+    policy = session_policy(transport.inspection_session(job, targets))
+    for prefix in prefixes:
+        assert not session_allows(policy, "s3:GetObject", f"{bucket}/{prefix}/.pulumi/stacks/index")
+    assert session_allows(policy, "s3:GetObject", f"{bucket}/messages/.pulumi/stacks/index")
+    assert session_allows(policy, "s3:GetObject", "arn:aws:s3:::app-workload/project-1/index.html")
+
+
+def test_session_never_truncates_sibling_protection_at_sts_limit():
+    job = dict(identity=IDENTITY, region=REGION, account=ACCOUNT)
+    targets = [{"identity": "pulumistate/" + char} for char in "abcdefghijklmnopqrstuvwxyz0123456789"]
+    policy = session_policy(transport.inspection_session(job, targets))
+    for target in targets:
+        state = f"arn:aws:s3:::{target['identity']}/.pulumi/stacks/index"
+        assert not session_allows(policy, "s3:GetObject", state)
+    assert session_allows(policy, "s3:GetObject", f"arn:aws:s3:::{IDENTITY}/.pulumi/meta.yaml")
 
 
 @pytest.mark.parametrize("action", ["drift", "plan --destroy"])
