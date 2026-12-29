@@ -8,6 +8,9 @@ Its queue and parameter have separate S3 state. Each mutation needs a reviewed
 PR preview and a single-use confirmation. IAM `POST /runs` supports reads only.
 Pulumi runs native updates. No Pulumi Cloud account or saved plan is required.
 
+See [controller installation and removal](docs/INSTALL.md) for prerequisites,
+`just install`, `just verify`, `just uninstall` and `just verify-clean`.
+
 The standalone CLI and Config0 trial use a separate project, `openci-sqs`. It manages
 the standard queue `openci-pulumi-<stack>` with `Purpose=openci-pulumi-test` and
 exports `queueUrl`. Use a dedicated stack and reserve its queue name in the account
