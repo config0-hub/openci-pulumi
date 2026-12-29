@@ -10,7 +10,7 @@ import boto3
 
 from ..results import MARKER, Failure, drift_outcome, mutation, preview_document, require
 from ..runner import Pulumi
-from .evidence import BINDING, ERRORS, MUTATIONS, PREVIEWS, validate
+from .evidence import BINDING, COMMAND_ERRORS, ERRORS, MUTATIONS, PREVIEWS, validate
 from .github import digest
 
 
@@ -110,6 +110,9 @@ def main():
         # Never send stdout, stderr, state, arbitrary exception text or resource names.
         reason = "Pulumi job failed"
         if isinstance(exc, Failure):
+            for command, label in COMMAND_ERRORS.items():
+                if str(exc).startswith(f"pulumi {command} exited "):
+                    reason = label
             for label in ERRORS:
                 if str(exc) == label or str(exc).endswith(f"({label})"):
                     reason = label

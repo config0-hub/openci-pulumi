@@ -1,0 +1,6 @@
+type: skill
+name: openci-pulumi-pipeline
+description: .shared-llm/this_repo/layers/skills/this_repo/openci-pulumi-pipeline/description.md
+inputs:
+  - .shared-llm/this_repo/layers/skills/this_repo/openci-pulumi-pipeline/workflow.md
+output: .claude/skills/openci-pulumi-pipeline/SKILL.md

@@ -39,7 +39,9 @@ BINDING = (
     "commit_hash",
     "folder",
 )
+COMMAND_ERRORS = {"preview": "Pulumi preview failed", "up": "Pulumi update failed"}
 ERRORS = {
+    *COMMAND_ERRORS.values(),
     "access denied",
     "stack locked",
     "stack not found",

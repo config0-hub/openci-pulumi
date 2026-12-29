@@ -117,10 +117,12 @@ def test_installed_pipeline(host, aws, monkeypatch):
         role = h.settings["roles"]["preview" if read else "execute"].split("/")[-1]
         assert job["session_arn"].endswith(f"/{role}/{trigger}")
         start = len(requests)
+        syntax_error = job["files"]["__main__.py"] == "if canary-private"
         output = execute(
             ["/bin/sh", "-c", command],
             root,
             dict(env, **session_env, TRIGGER_ID=trigger, PYTHONPATH="/opt/engine"),
+            ok=not syntax_error,
         )
         assert session_env["AWS_SESSION_TOKEN"] not in output and "canary-private" not in output
         demo = Path("infra/demo-roles.yaml").read_text()
@@ -132,12 +134,16 @@ def test_installed_pipeline(host, aws, monkeypatch):
                 if read and method not in ("GET", "HEAD") and "/.pulumi/locks/" not in path:
                     unexpected.add((job["action"], method, path))
         shutil.rmtree(root)
-        return 0, output
+        return int(syntax_error), output
 
     h.unseal = unseal
     h.execute = run_package
     h.pipeline = yaml.safe_load(Path(".openci_pulumi/pipelines/demo.yaml").read_text())
     entry = FOLDER + "/__main__.py"
+    h.overrides[entry] = "if canary-private"
+    h.run("pulumi plan " + FOLDER, "failed")
+    assert "syntax" in h.comments[-1] and "__main__.py" in h.comments[-1]
+    assert h.row["reason"] != "Pulumi job failed"
     h.overrides[entry] = (
         Path(entry).read_text() + '\npulumi.export("private",pulumi.Output.secret("canary-private"))\n'
     )

@@ -16,6 +16,8 @@ between preview and up. Do not use a write-capable binding for inspection.
 Before live use verify how restricted inspection credentials and separately
 authorized mutation credentials reach the appropriate orders. If the installation
 only has the inspected default binding, safe combined update is blocked there.
+The interactive wait controls order execution. It cannot restrict the shared
+role's permissions. The hosted controller's read policy does not run here.
 The standalone commands can use separate operator-supplied sessions.
 
 The tenant must supply and test the following access. Treat the reviewed program,
@@ -85,6 +87,13 @@ the normal workflow. All orders run serially and use the existing failure behavi
 | `drift` | Independent inspection. Read `clean` or `drift_detected` in the output. A failed read fails the order |
 | `destroy-preview` | Independent inspection with `METHOD=create`. Review it before requesting removal. A remove order would require zero remaining resources |
 | Explicit removal | The run definition's `destroy.workflow_name` selects `pulumi_sqs_destroy` with `destroy.arguments`. The workflow checks `DESTROY` and sets `METHOD=destroy` before building the remove order. Only this path invokes `destroy` |
+
+**Remove can destroy existing resources even after a preview-only trial.**
+Preview never starts removal. Explicit Remove uses its own arguments and runs
+native destroy without another prompt or a required destroy preview. Before
+choosing Remove, compare the account, Region, backend and stack in both argument
+blocks against the intended disposable target. Run and review `destroy-preview`
+for that exact target first. The workflow does not cross-check those blocks.
 
 Preview and the approved `up` compare the program with recorded state without
 refreshing it. A changed Purpose tag or an externally deleted queue can leave
@@ -187,10 +196,10 @@ by explicit removal. No order retries the mutation or clears a lock for you.
 ## Source map
 
 The original checks used Jiffy `2f6195719c`, aws-execution-engine `2635b404`
-contract 5.2 and OpenCI-CF main `688339e`. The paths below use the new
-Config0 workflow names. The CF wheel layout and split between
+contract 5.2 and openci-cf main `688339e`. The paths below use the new
+Config0 workflow names. The openci-cf wheel layout and split between
 submission and terminal evidence carry over. Hosted orchestration is adapted
-separately. Change sets and the single-file publisher adapter are CF-specific.
+separately. Change sets and the single-file publisher adapter are specific to openci-cf.
 
 | Jiffy path below `src/` | Contract used |
 | --- | --- |

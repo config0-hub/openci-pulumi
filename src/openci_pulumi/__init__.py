@@ -1,1 +1,1 @@
-"""OpenCI Python Pulumi runners and hosted orchestration."""
+"""openci-pulumi Python runners and hosted orchestration."""

@@ -1,4 +1,4 @@
-# Hosted Pulumi jobs
+# Hosted openci-pulumi jobs
 
 Deploy one controller per trusted GitHub repository and trigger in one commercial
 AWS account and Region. The example runs [messages](../examples/messages/__main__.py)
@@ -136,6 +136,57 @@ python3 -m zipfile -e dist/source.zip build/setup
    `/openci-pulumi/settings`. Adapt the trust tag list, resource policies,
    review types and key policies for other projects. Verify effective grants
    including boundaries and resource policies before use.
+
+   For plan, destroy preview, drift and report the controller combines the
+   AWS managed [ReadOnlyAccess](https://docs.aws.amazon.com/aws-managed-policy/latest/reference/ReadOnlyAccess.html)
+   policy with an [inline session policy](../src/openci_pulumi/hosted/transport.py).
+   Both apply only to the assumed session. Existing role grants still limit
+   provider inspection, including EC2 Describe calls for other projects.
+   Check the managed policy and restrict the role's access to sensitive data.
+
+   The session also permits role-authorized
+   [`secretsmanager:GetSecretValue`](https://docs.aws.amazon.com/secretsmanager/latest/apireference/API_GetSecretValue.html)
+   for secret version lookups and drift checks. The demo roles have no such
+   grant. Role authors must limit reads to the secret ARNs each project needs
+   and check any associated KMS decrypt grants. Preview code can read those
+   values. Keep them out of logs and outputs.
+
+   The inline policy excludes SQS message receipt and denies S3 puts and
+   deletes outside `s3://<registered bucket>/<prefix>/.pulumi/locks/*`.
+   Workload buckets can retain role-authorized object and version reads.
+   The provider needs `s3:GetObject` even for [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)
+   during drift and preview lookups.
+
+   **Before upgrading the controller or adding a target**, update both roles.
+   Keep the state bucket dedicated and scope state grants to the tagged prefix.
+   In the template's shared policy, repeat the explicit deny for every reserved
+   prefix. Use the same literal prefix in the bucket path and the
+   `StringNotEquals` test against `aws:PrincipalTag/PulumiPrefix`. This blocks
+   other stacks' object and version reads, puts and deletes even with a broad
+   workload grant. Retain the deny after retiring a stack. Custom roles need
+   equivalent isolation. Verify both roles before enabling runs.
+
+   The controller sends only the selected backend in the session policy.
+   Adding siblings leaves the workload read permissions and session size
+   unchanged. The controller rejects an inline policy plus managed ARN above
+   [2,048 characters](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html).
+   A 63-character bucket and 64-character prefix use 1,693 in `ap-southeast-2`.
+   Check the rendered role policies separately against the
+   [10,240-character aggregate inline limit per role](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html).
+   If the policy update fails, leave the new target disabled until both roles
+   protect its prefix.
+
+   Inspection needs KMS decrypt for Pulumi secrets. If the bucket uses
+   SSE-KMS, verify existing role and key grants for decrypt and
+   `kms:GenerateDataKey` on its encryption key. The session permits data-key
+   generation only through regional S3 with the lock object ARN or, for
+   [S3 Bucket Keys](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingKMSEncryption.html#encryption-context),
+   the registered bucket ARN as encryption context. S3 still enforces the
+   lock path in both cases. The demo template supplies no data-key grant.
+   A denied assumption or missing read grant has no unrestricted fallback.
+   Keep the separate preview role and check both mappings against role outputs.
+   The session policy covers the supplied credentials only. It cannot isolate
+   Python from other credentials available to the build.
 6. Make the example files and [pipeline](../.openci_pulumi/pipelines/demo.yaml)
    available on the trusted head. Configure a GitHub webhook on the repository
    using output `WebhookUrl`, the registered HMAC secret, JSON, TLS verification
@@ -151,6 +202,13 @@ one and omit the trailing newline. Indented examples, quotes, fenced blocks,
 inline code and unrelated comments are ignored silently. Use the token returned
 by the intent instead of the placeholder. Check each terminal result before
 continuing.
+
+After preparing a read or consuming a confirmation, the controller tries
+to post the run ID and commit before dispatch. For a confirmation it also
+names the folder and the grace period. The run ID is the Step Functions
+execution name. An operator can stop that execution during grace. Delivery
+can be delayed or fail, so check the execution and registry before acting
+on a missing or late reply. An accepted command can still fail its checks.
 
 ```text
 pulumi plan examples/messages
@@ -216,6 +274,18 @@ pipeline digest, position, input pin, state digest and predecessor IDs. A
 replacement, opposite mutation or expired history invalidates later progress.
 Restart at step 1 after a new preview if necessary.
 
+For the demo, apply changes `examples/messages` first and `examples/settings`
+second. Destroy starts with `examples/settings`. Use the step numbers in the
+current preview. A folder preview or an API run cannot replace the full PR
+preview between steps. If a push interrupts a drift check or report, repeat
+the same read on the same folders or pipeline at the new head.
+
+For an unused confirmation after a push, preview the new commit and obtain
+any required approval again. If only the token expired, request a new one
+while the preview is still current. If a token was already used or the
+previous run's outcome is uncertain, [check that run](#if-a-run-stalls-or-the-target-stays-busy)
+before proceeding. A push does not cancel a dispatched job.
+
 ### What authorizes a change
 
 The webhook validates the raw HMAC-SHA256 body, event, repository, matching
@@ -248,11 +318,22 @@ dismissal by that reviewer revokes their approval.
 
 A published PR preview of the correct kind must still be latest for every
 required target, match the inputs and be less than an hour old. A superseding
-API preview cannot authorize a mutation. The intent comment identifies the
-source run, folder and head, with fenced JSON containing `intent_id`,
+API preview cannot authorize a mutation. The controller records
+`review_published=true` on a successful PR preview only after GitHub accepts
+the full summary. A skipped, failed or abbreviated review cannot authorize
+a change, even after restoring registration. Run a new preview after upgrading
+because older runs lack this evidence.
+
+The intent comment identifies the source run, folder, head, account, Region,
+project, stack and backend for the selected step. Review the native delete
+and replacement counts against that source. Counts can include stack and
+provider operations. Replacement phases can describe the same resource.
+**Apply can delete or replace resources even when destroy is disabled.**
+The destroy gates control the explicit destroy command. The fenced JSON contains `intent_id`,
 `confirm_token`, `expires_at`, `pipeline` and `step`. The eight-hex token is
 public to PR readers. A new signed command from an authorized operator must
-consume it once within 600 seconds. The controller conditionally records the
+consume it once within 600 seconds. An authorized operator can automate this
+step. Confirmation alone does not establish human review. The controller conditionally records the
 consumer, then waits at least 15 seconds for apply or 60 seconds for destroy
 with a one-second rounding allowance. Expiry after consumption is allowed.
 The workflow rechecks ownership, head, approval, source, gates and checkpoint
@@ -285,6 +366,16 @@ counts and grouped step types. Only registered public types are named. Other
 types are grouped as `other`. An unchanged step can be absent. Inspect the
 pinned source for resource details. Raw inputs, names, values, outputs,
 diagnostics, environment and exported state stay out of comments and registry.
+The worker reports fixed failure categories. For a preview or update failure,
+inspect the pinned `__main__.py` for syntax errors, unavailable imports and
+provider calls. Reproduce with the pinned dependencies in an isolated test
+stack. The PR and engine result omit the Python traceback. Check for partial
+changes after an update failure. A failed drift check leaves drift unknown
+for that folder. Neither changed nor failed drift invalidates an earlier
+preview or unused token. Investigate the result, reconcile state and review
+a fresh preview before requesting another confirmation. A normal preview
+still compares the program with recorded state.
+
 This is a generic AWS resource inventory. The standalone SQS URL and Purpose
 checks still belong to the original trial.
 
@@ -325,8 +416,9 @@ Use consistent reads for the actual run and folder rows.
   include `pipeline_step`. Successful confirmations add `pipeline`,
   `step_index` and `step_count` without `pipeline_step`.
   Rejected comments reserve the same key with `reply_claimed` and no run ID,
-  status or index entry. A separate `summary` sort key reserves the terminal
-  PR reply. Both reservations use the run retention period.
+  status or index entry. Separate `progress` and `summary` sort keys reserve
+  the acceptance and terminal PR replies. Each reservation lasts for the run
+  retention period. The controller never retries a lost progress POST.
 * API acceptance writes the key reservation and run metadata together. The
   original deterministic request key now holds `api_run_id`. Earlier runs at
   that key remain replayable until expiry. Use the returned run ID for lookups.
@@ -339,8 +431,8 @@ Use consistent reads for the actual run and folder rows.
   `intent#<token>/meta` records have 90-day TTL. Stack rows persist.
   Pipeline digest is SHA-256 of compact JSON arrays of folder groups in forward order.
 
-At Jiffy `2f6195719c`, the Config0 GitOps driver emits TF commands and the
-watcher grant names the TF registry. Future platform work must map the Pulumi
+At Jiffy `2f6195719c`, the Config0 GitOps driver emits openci-tf commands and the
+watcher grant names the openci-tf registry. Future platform work must map the openci-pulumi
 registration, typed operations, command prefix, source selection, existing
 approval path, registry watch permissions and write-back. A consumer should
 persist the accepted ID before parking and resume from the registry. This
@@ -349,9 +441,9 @@ keeps its own interactive order and three-step engine collector.
 
 ## Dispatch, interruption and recovery
 
-The workflow follows OpenCI-CF `688339e` for ingress, controller tasks,
+The workflow follows openci-cf `688339e` for ingress, controller tasks,
 conditional ownership, checkpoint history and terminal EventBridge handling.
-The command and registry conventions follow OpenCI-TF `9e128b2`. The only
+The command and registry conventions follow openci-tf `9e128b2`. The only
 external execution service is aws-execution-engine `2635b40` contract 5.2.
 
 1. The controller assumes the appropriate tagged target role and checks its
@@ -369,8 +461,12 @@ external execution service is aws-execution-engine `2635b40` contract 5.2.
 4. The controller checks `s3://<done>/<execution_id>/done` every 60 seconds
    until the per-folder deadline including startup and polling margin. It
    validates age, size, trigger, single command, exit and one matching report.
+   Within the 1,000,000-byte marker limit, a CodeBuild fallback can include
+   long private build context. Only recognized failure labels reach the PR
+   and registry. A fallback cannot prove a mutation stopped. The controller
+   retains the owner and reports an uncertain result for reconciliation.
    Only Poll retries transient Lambda service, SDK or throttle errors, with
-   the OpenCI-TF backoff of 1, 2 and 4 seconds. Submit never retries. After
+   the openci-tf backoff of 1, 2 and 4 seconds. Submit never retries. After
    an uncaught submission or exhausted polling error, the Map discards the
    error payload and Finish reads the registry. An unsettled dispatched job
    can retain its lock even if the engine finished.
@@ -383,6 +479,8 @@ external execution service is aws-execution-engine `2635b40` contract 5.2.
    The existing registry grants cover these [transactional writes](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html).
    A failed PR preview publication blocks authorization. For an executed
    mutation, inspect `notification_failed` and the terminal registry evidence.
+   If the repo or trigger no longer matches at Finish, the controller flags the
+   skipped mutation reply without changing the outcome or retrying the POST.
 
 On a caught workflow failure, Abort records the terminal outcome and handles
 locks before attempting a PR summary. Finish and Abort reserve a single reply
@@ -392,9 +490,21 @@ be absent. Check the registry even if an earlier success comment appeared
 before a terminal write failed. The separate EventBridge finalizer has only
 registry access and sends no PR notification.
 
-If interrupted, stop further changes. Examine the run, folder row, engine
-execution ID, done object, CodeBuild status, locks, original stack export,
-pending operations and live AWS resources. Keep raw evidence private.
+### If a run stalls or the target stays busy
+
+Stop further changes. Do not resubmit. For a missing result or `Target busy`,
+use consistent registry reads to trace the lock, including for read jobs.
+
+1. Match the PR run ID to `run#<run_id>/meta` and the named controller execution.
+   For the affected folder, look up `stack#<identities[folder]>/meta`. If it has
+   an `owner`, follow **that** run ID. A refused command can have a different ID.
+   Stack locks have no TTL.
+2. Check the owner's folder row for `dispatch_possible`. Match `execution_id` to
+   the engine execution, CodeBuild status and `s3://<done>/<execution_id>/done`.
+   A missing acknowledgement or result cannot rule out execution.
+3. Compare the original stack export, current checkpoint, pending operations,
+   Pulumi backend locks and live AWS resources. Keep raw evidence private.
+
 A scoped EventBridge rule handles stopped, timed-out or failed outer executions.
 It preserves terminal results and releases only undispatched or settled targets.
 The controller records `dispatch_possible` before sending. An exact init-job
@@ -406,8 +516,10 @@ Stopping the outer workflow does **not** cancel an engine job.
 Never redrive a mutation, clear a live lock or initialize over an existing stack.
 Confirm that controller and engine have stopped. Reconcile any partial changes
 and stale Pulumi lock under operator control. Only then conditionally remove
-the exact DynamoDB owner with a revision check and increment. A new preview
-and confirmation are required. No automatic takeover, mutation retry, repair or rollback
-is provided. Investigate stuck accepted runs against the named workflow before
+the exact DynamoDB owner with a revision check and increment. If the owner or
+revision changed, stop and investigate again. Preserve the stack row and
+checkpoint history. A change requires a fresh full PR preview and confirmation.
+There is no automatic takeover, mutation retry, repair or rollback.
+Investigate stuck accepted runs against the named workflow before
 resubmitting the same API request. Review retained state and the retained table
 separately when removing infrastructure.

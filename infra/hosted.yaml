@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: OpenCI-Pulumi single-repository controller for an existing execution engine
+Description: openci-pulumi single-repository controller for an existing execution engine
 Parameters:
   CodeBucket: {Type: String}
   CodeKey: {Type: String}

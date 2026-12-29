@@ -11,9 +11,9 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from ..results import Failure, require
 from . import gates, transport
-from .engine import ResourceRefused
-from .evidence import BINDING
-from .github import GitHub
+from .engine import FINALIZER_ERRORS, ResourceRefused
+from .evidence import BINDING, COMMAND_ERRORS
+from .github import COMMENT_LIMIT, GitHub
 from .registry import Registry, folder_key, registration
 
 TERMINAL = ("succeeded", "failed", "infrastructure_error")
@@ -25,10 +25,12 @@ def verify(git, run):
         "Registration changed",
     )
     if run["ingress_source"] == "github":
-        sha = git.head(
-            run["notification_target"]["pr_number"], run["actor"], approval=run["action"] in gates.GRACE
+        git.head(
+            run["notification_target"]["pr_number"],
+            run["actor"],
+            approval=run["action"] in gates.GRACE,
+            expected_sha=run["commit_hash"],
         )
-        require(sha == run["commit_hash"], "Head moved")
     else:
         require(
             run["ingress_source"] == "api"
@@ -87,20 +89,40 @@ def check_mutation(db, git, run, intent, consume, configs=None):
     if configs is None:
         configs = {name: resolve(git, run, name) for name in run["selection"]}
     targets = {name: db.owned(run, cfg["identity"]) for name, cfg in configs.items()}
-    checked = gates.checked_plan(db, git, run, configs, targets)
+    checked, selected = gates.checked_plan(db, git, run, configs, targets)
     folder = checked["folders"][0]
     verify(git, run)
     if intent:
         gates.authorize(db, run, intent, checked, targets[folder], consume)
     else:
-        gates.issue(db, git, run, checked, targets[folder])
-    return folder, configs[folder], targets[folder]
+        gates.issue(db, git, run, checked, targets[folder], selected)
+    return folder, configs[folder], targets[folder], selected["state_digest"]
+
+
+def acknowledge(db, git, run):
+    action = run["action"]
+    label = "plan --destroy" if action == "plan_destroy" else action
+    text = f"openci-pulumi **{label} accepted** · run `{run['run_id']}` at `{run['commit_hash']}`."
+    if "confirm" in run:
+        text += (
+            f" Confirmation received for `{run['jobs'][0]}`. Waiting at least {gates.GRACE[action]} seconds "
+            "before dispatch. An operator can stop this Step Functions run during grace."
+        )
+    try:
+        if db.claim_reply(run["pk"], "progress"):
+            git.comment(run["notification_target"]["pr_number"], text)
+    except Exception:
+        # A lost progress reply must never cause a second POST or change dispatch.
+        logging.warning("Could not acknowledge run %s", run["run_id"])
 
 
 def prepare(db, git, run):
     require(run["status"] == "accepted", "Already started")
     verify(git, run)
     intent = gates.token_record(db, run) if "confirm" in run else None
+    if intent:
+        # Dispatch invalidates the plan. Don't tell a second consumer to replan.
+        require(intent["used"] is False, gates.USED_TOKEN)
     names, checkpoint = gates.selection(git, run, intent)
     require(all(name in git.settings["targets"] for name in names), "Unregistered folder")
     identities = {name: git.settings["targets"][name]["identity"] for name in names}
@@ -117,13 +139,15 @@ def prepare(db, git, run):
             db.put(target)
     wait = 0
     if run["action"] in gates.GRACE:
-        folder, _, _ = check_mutation(db, git, run, intent, True, configs)
+        folder, _, _, _ = check_mutation(db, git, run, intent, True, configs)
         names = [folder] if intent else []
         if intent:
             wait = gates.GRACE[run["action"]] + 1
             run.update(source_run_id=intent["source_run_id"])
     run.update(jobs=names)
     db.put(run)
+    if names and run["ingress_source"] == "github":
+        acknowledge(db, git, run)
     return {"run_id": run["run_id"], "folders": names, "wait": wait}
 
 
@@ -132,10 +156,8 @@ def submit(db, git, run, folder):
     expected_state = None
     if action in gates.GRACE:
         intent = gates.token_record(db, run)
-        expected, cfg, target = check_mutation(db, git, run, intent, False)
+        expected, cfg, target, expected_state = check_mutation(db, git, run, intent, False)
         require(expected == folder, "Wrong checkpoint")
-        source = db.get("run#" + intent["source_run_id"], folder_key(folder))
-        expected_state = source["state_digest"]
     else:
         verify(git, run)
         cfg = resolve(git, run, folder)
@@ -204,30 +226,106 @@ def poll(db, run, folder):
     return {"pending": False}
 
 
-def summary(run, rows):
+def guidance(run, rows):
+    reasons = {run.get("reason"), *(row.get("reason") for row in rows)}
+    lock_issue = reasons & {"Target busy", "stack locked", "Lock lost"}
+    if run["status"] == "infrastructure_error" and not lock_issue:
+        errors = [row for row in rows if row["status"] == "infrastructure_error"]
+        # Match release's fallback for older rows. Abort omits rows even after dispatch.
+        possible = any(row.get("dispatch_possible", bool(row.get("execution_id"))) for row in errors)
+        if (not rows and run.get("failure_stage") == "prepare") or (errors and not possible):
+            return (
+                "Jobs with infrastructure errors were not dispatched. "
+                "Check the controller run and correct the cause before making a new request."
+            )
+    if run["status"] == "infrastructure_error" or lock_issue:
+        return (
+            "Check the owning run and engine job with an operator. "
+            "Do not resubmit or clear locks while the outcome is uncertain."
+        )
     action = run["action"]
-    text = f"OpenCI-Pulumi **{action} {run['status']}** · `{run['run_id']}` at `{run['commit_hash']}`"
+    checkpoint = run.get("checkpoint") or {}
+    selection = checkpoint or run
+    if "confirm" in run and not checkpoint:
+        selection = {"folders": run.get("selection")}
+    if reasons & {
+        "Missing plan",
+        "No current PR plan",
+        "Expired plan",
+        "Partial plan",
+        "Plan superseded",
+        "Head moved",
+        "Replan after current checkpoints",
+        "Predecessor changed",
+        "Predecessor state changed",
+        "Changed pipeline",
+        "state changed",
+    }:
+        if not selection.get("pipeline") and not selection.get("folders"):
+            if "confirm" in run and "Head moved" in reasons:
+                # Prepare rejected the head before verifying the token or its consumer.
+                return "Check the previous run. Do not resubmit while its outcome is uncertain."
+            return "Preview the current head and request a new confirmation."
+        if action in ("drift", "report"):
+            return f"Run `{gates.read_command(action, selection)}` on this PR at the new head."
+        plan = gates.plan_command(action, selection)
+        advice = f"Run `{plan}` on this PR and review the fresh preview."
+        if "Replan after current checkpoints" in reasons:
+            return advice
+        if checkpoint.get("step_index", 1) > 1:
+            first = gates.request_command(action, dict(checkpoint, step_index=1))
+            advice += f" If earlier checkpoints are missing or invalid, restart with `{first}`."
+        return advice
+    if reasons.intersection(COMMAND_ERRORS.values()):
+        advice = "Check `__main__.py` at this commit for syntax, imports and provider errors."
+        if action == "apply":
+            advice += " Reconcile any partial changes first."
+        return advice + " Reproduce privately in an isolated preview."
+    if action in gates.GRACE and any(row.get("dispatch_possible") for row in rows):
+        return "Check for partial changes and reconcile state before a new preview."
+    if reasons & {"Engine job failed", "Pulumi job failed", *FINALIZER_ERRORS}:
+        return "Check the engine job, pinned dependencies and stack setup privately."
+    return ""
+
+
+def summary(run, rows, *, compact=False):
+    action = run["action"]
+    text = f"openci-pulumi **{action} {run['status']}** · `{run['run_id']}` at `{run['commit_hash']}`"
+    if compact:
+        text += "\n\nReview too large for a PR comment. Check the folder records in the registry."
     for position, row in enumerate(rows, 1):
         label = row.get("reason", row.get("outcome", row["status"]))
         prefix = (
             f"Step {position} · " if run.get("pipeline") and action in gates.PREVIEW.values() else ""
         )
         text += f"\n\n{prefix}**`{row['folder']}`** {label}"
-        if "managed" in row:
+        if not compact and "managed" in row:
             text += f" · {row['managed']} managed in `{row['project']}/{row['stack']}`"
             if row["changes"]:
                 text += " · " + ", ".join(f"{op} {n}" for op, n in row["changes"].items())
             for item in row["review"]:
                 text += f"\n- {item['op']} {item['count']} × `{item['type']}`"
+    if action == "drift" and (run.get("drift_detected") or run["status"] != "succeeded"):
+        if not any(item.get("reason") == "Head moved" for item in [run, *rows]):
+            text += (
+                "\n\nBefore confirming a change, investigate drift or failed checks, "
+                "reconcile state and review a fresh preview. Earlier tokens may still be valid."
+            )
     if run["status"] != "succeeded":
-        reason = run.get("reason", "Check the run and engine result")
-        return text + f"\n\n{reason}. Inspect state and locks before a fresh preview."
+        if run.get("reason"):
+            text += f"\n\n{run['reason']}."
+        if action == "drift":
+            text += "\n\nDrift is unknown for failed or unfinished folders."
+        advice = guidance(run, rows)
+        return text + (f"\n\n{advice}" if advice else "")
     pipeline = run.get("pipeline")
     if action in ("plan", "plan_destroy"):
         verb = "apply" if action == "plan" else "destroy"
-        text += "\n\nReview the pinned Python and preview before requesting a change."
+        text += f"\n\nReview the pinned Python and preview against recorded state. {gates.PREVIEW_LIMIT[verb]}"
         if pipeline:
-            text += f" Use `pulumi {verb} pipeline {pipeline} step N` for the next checkpoint."
+            text += " Request only the next step. Replan the full pipeline between steps."
+            for position, row in enumerate(rows, 1):
+                text += f"\n- `{row['folder']}` · `pulumi {verb} pipeline {pipeline} step {position}`"
         else:
             text += " Request one folder with " + " or ".join(
                 f"`pulumi {verb} {row['folder']}`" for row in rows
@@ -236,11 +334,13 @@ def summary(run, rows):
         step = run["step_index"]
         text += f"\n\nCheckpoint {step}/{run['step_count']} complete."
         if step < run["step_count"]:
-            plan = "plan" if action == "apply" else "plan --destroy"
+            plan = gates.plan_command(action, run)
             text += (
-                f" Refresh with `pulumi {plan} pipeline {pipeline}`, then review before "
+                f" Wait until the next second. Run `{plan}` and review all folders before "
                 f"`pulumi {action} pipeline {pipeline} step {step + 1}`."
             )
+    elif action == "drift":
+        text += "\n\nRefresh preview only. No drift was repaired."
     return text
 
 
@@ -266,19 +366,34 @@ def finish(db, git, run, failure=None):
             run["drift_detected"] = False
     if "confirm" in run and run["status"] == "succeeded" and run["checkpoint"]:
         run.update(run["checkpoint"])
+    preview = run["action"] in gates.PREVIEW.values()
     if (
         git
         and git.repo == run["repo_name"]
+        and git.settings["trigger_id"] == run["trigger_id"]
         and run["ingress_source"] == "github"
         and (not run.get("intent_id") or run["status"] != "succeeded")
     ):
         try:
             require(db.claim_reply(run["pk"], "summary"), "Summary already claimed")
-            git.comment(run["notification_target"]["pr_number"], summary(run, rows))
+            text = summary(run, rows)
+            if len(text) >= COMMENT_LIMIT:
+                # Keep the uncertainty warning. A partial review cannot authorize a change.
+                run["notification_failed"] = True
+                if run["status"] == "succeeded" and preview:
+                    run["status"] = "failed"
+                text = summary(run, rows, compact=True)
+            git.comment(run["notification_target"]["pr_number"], text)
+            if preview and run["status"] == "succeeded":
+                run["review_published"] = True
         except (Failure, HTTPException, OSError, ValueError, RuntimeError, BotoCoreError, ClientError):
             run["notification_failed"] = True
-            if run["action"] in ("plan", "plan_destroy"):
-                run["status"] = "failed"
+    elif git and "confirm" in run and run["ingress_source"] == "github":
+        # Finish skipped a mutation reply because registration no longer matches.
+        run["notification_failed"] = True
+    if preview and run["ingress_source"] == "github" and run["status"] == "succeeded":
+        if not run.get("review_published"):
+            run.update(status="failed", notification_failed=True)
     db.put(run)
     return release(db, run)
 
@@ -397,4 +512,4 @@ def handler(event, context):
         return task(event)
     except Exception:
         # Avoid Lambda exception rendering of untrusted inputs and AWS messages.
-        raise RuntimeError("OpenCI-Pulumi workflow task failed") from None
+        raise RuntimeError("openci-pulumi workflow task failed") from None

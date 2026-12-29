@@ -11,6 +11,8 @@ import yaml
 
 from ..results import Failure, require
 
+COMMENT_LIMIT = 60000
+
 
 class ClosedPullRequest(Failure):
     """Trusted repository and operator, but the PR is closed."""
@@ -147,7 +149,7 @@ class GitHub:
         finally:
             conn.close()
 
-    def head(self, pr, actor, approval=False):
+    def head(self, pr, actor, approval=False, expected_sha=None):
         require(actor in self.settings["operators"], "Unauthorized operator")
         permission = self.request(f"collaborators/{quote(actor, safe='')}/permission")
         require(permission["permission"] in ("admin", "write", "maintain"), "Write access required")
@@ -163,6 +165,7 @@ class GitHub:
         if pull["state"] == "closed" or pull.get("merged") is True:
             raise ClosedPullRequest("Closed PR")
         require(pull["state"] == "open", "Untrusted PR")
+        require(expected_sha is None or sha == expected_sha, "Head moved")
         if approval and self.settings.get("require_approval", True) is not False:
             latest = {}
             for page in range(1, 11):
@@ -182,12 +185,13 @@ class GitHub:
                     and review["commit_id"] == sha
                     for user, review in latest.items()
                 ),
-                "Current approval required",
+                "Current approval required. Ask a registered reviewer other than the PR author "
+                "to approve this commit",
             )
         return sha
 
     def comment(self, pr, text):
-        require(len(text) < 60000, "Review too large")
+        require(len(text) < COMMENT_LIMIT, "Review too large")
         self.request(f"issues/{pr}/comments", {"body": text})
 
     def file(self, sha, name):

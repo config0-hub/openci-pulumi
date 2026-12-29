@@ -15,8 +15,53 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from ..results import MARKER, require
-from .engine import ResourceRefused, seal, validate_ack, validate_result, validate_timeout
+from .engine import (
+    FINALIZER_ERRORS,
+    ResourceRefused,
+    seal,
+    validate_ack,
+    validate_result,
+    validate_timeout,
+)
 from .evidence import ERRORS, MUTATIONS, validate
+
+
+def inspection_session(job):
+    """Intersect role grants with AWS inspection plus this backend's native locks."""
+    identity = job["identity"]
+    bucket = "arn:aws:s3:::" + identity.split("/")[0]
+    backend = f"arn:aws:s3:::{identity}/.pulumi"
+    locks = backend + "/locks/*"
+    via = {"kms:ViaService": f"s3.{job['region']}.amazonaws.com"}
+    # S3 Bucket Keys use the bucket ARN instead of the lock object's ARN.
+    context = {"kms:EncryptionContext:aws:s3:arn": [locks, bucket]}
+    generate = {"Action": "kms:GenerateDataKey", "Resource": "*"}
+    statements = [
+        {
+            "Effect": "Allow",
+            "Action": ["kms:Decrypt", "secretsmanager:GetSecretValue"],
+            "Resource": "*",
+        },
+        {"Effect": "Allow", "Action": ["s3:PutObject", "s3:DeleteObject"], "Resource": locks},
+        {"Effect": "Deny", "Action": ["s3:Put*", "s3:Delete*"], "NotResource": locks},
+        # ReadOnlyAccess includes receiving messages, which changes queue visibility.
+        {"Effect": "Deny", "Action": "sqs:ReceiveMessage", "Resource": "*"},
+        {
+            **generate,
+            "Effect": "Allow",
+            "Resource": f"arn:aws:kms:{job['region']}:{job['account']}:key/*",
+            "Condition": {"StringEquals": via, "StringLike": context},
+        },
+        # Separate denies so either missing or mismatched condition blocks key generation.
+        {**generate, "Effect": "Deny", "Condition": {"StringNotEquals": via}},
+        {**generate, "Effect": "Deny", "Condition": {"StringNotLike": context}},
+    ]
+    # Both roles isolate state by PulumiPrefix. Listing siblings here would
+    # consume the STS budget and a global GetObject deny breaks workload HEAD.
+    managed = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+    policy = json.dumps({"Version": "2012-10-17", "Statement": statements}, separators=(",", ":"))
+    require(len(policy) + len(managed) <= 2048, "Inspection session policy too large")
+    return {"PolicyArns": [{"arn": managed}], "Policy": policy}
 
 
 def target_session(settings, job):
@@ -43,12 +88,14 @@ def credentials(settings, job, timeout):
         "Invalid session",
     )
     role, expected = target_session(settings, job)
+    policy = {} if job["action"] in MUTATIONS else inspection_session(job)
     session = boto3.client("sts").assume_role(
         RoleArn=role,
         RoleSessionName=job["execution_id"],
         ExternalId=external,
         Tags=[{"Key": "PulumiPrefix", "Value": job["identity"].split("/")[1]}],
         DurationSeconds=max(900, timeout + 600),
+        **policy,
     )["Credentials"]
     target = {
         "aws_access_key_id": session["AccessKeyId"],
@@ -189,13 +236,17 @@ def collect(row):
 def proof(row, raw):
     validate_result(raw, row["execution_id"])
     if raw["status"] == "failed":
+        reason = "Engine job failed"
+        if not raw["steps"]:
+            label = raw["error"].partition(":")[0]
+            if label in FINALIZER_ERRORS:
+                reason = label
         # A finalizer fallback or timeout alone cannot prove a running
         # mutation has actually stopped. Leave its owner in place.
         require(
             row["action"] not in MUTATIONS or (raw["steps"] and "error" not in raw),
-            "Uncertain mutation result",
+            f"Uncertain mutation result ({reason})",
         )
-        reason = "Engine job failed"
         if raw["steps"]:
             output = raw["steps"][0]["output"].strip()
             if output == "Bootstrap failed":

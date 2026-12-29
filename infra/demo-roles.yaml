@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Target sessions for the two OpenCI-Pulumi demo stacks
+Description: Target sessions for the two openci-pulumi demo stacks
 Parameters:
   ControllerRoleArn: {Type: String}
   ExternalId: {Type: String, NoEcho: true, MinLength: 16}
@@ -80,6 +80,17 @@ Resources:
           - Effect: Allow
             Action: s3:GetObject
             Resource: !Sub 'arn:aws:s3:::${StateBucket}/${!aws:PrincipalTag/PulumiPrefix}/.pulumi/*'
+          # Keep one deny per reserved prefix on both roles, even after retirement.
+          - Effect: Deny
+            Action: [s3:GetObject, s3:GetObjectVersion, s3:Put*, s3:Delete*]
+            Resource: !Sub 'arn:aws:s3:::${StateBucket}/messages/*'
+            Condition:
+              StringNotEquals: {aws:PrincipalTag/PulumiPrefix: messages}
+          - Effect: Deny
+            Action: [s3:GetObject, s3:GetObjectVersion, s3:Put*, s3:Delete*]
+            Resource: !Sub 'arn:aws:s3:::${StateBucket}/settings/*'
+            Condition:
+              StringNotEquals: {aws:PrincipalTag/PulumiPrefix: settings}
           - Effect: Allow
             Action: kms:Decrypt
             Resource: !Ref StateKeyArn
