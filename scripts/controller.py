@@ -56,15 +56,23 @@ def describe():
     return stack
 
 
+def handlers(template):
+    # Resource names and types are shared across products. Handler modules are product-specific.
+    return {
+        name: template["Resources"][name]["Properties"]["Handler"]
+        for name in ("Controller", "Finalizer", "Ingress")
+    }
+
+
 def check_template(stack_id, expected):
     body = aws("cloudformation", "get-template", stack_name=stack_id, template_stage="Original")[
         "TemplateBody"
     ]
     deployed = yaml.load(body, Loader=yaml.BaseLoader) if isinstance(body, str) else body
+    require(handlers(deployed) == handlers(expected), "Unexpected controller product.")
     resources = deployed["Resources"]
     require(
-        deployed["Description"] == expected["Description"]
-        and {k: v["Type"] for k, v in resources.items()}
+        {k: v["Type"] for k, v in resources.items()}
         == {k: v["Type"] for k, v in expected["Resources"].items()}
         and resources["Registry"].get("DeletionPolicy") == "Retain"
         and resources["Registry"].get("UpdateReplacePolicy") == "Retain",
@@ -107,7 +115,7 @@ def install(params, stack, source):
     return current, checksum
 
 
-def verify(stack, params, expected=None):
+def verify(stack, params, template, expected=None):
     require(stack["StackStatus"] in ("CREATE_COMPLETE", "UPDATE_COMPLETE"), "Controller is not ready.")
     require(
         params == {p["ParameterKey"]: p["ParameterValue"] for p in stack["Parameters"]},
@@ -139,8 +147,9 @@ def verify(stack, params, expected=None):
     require(
         checksum and (expected is None or checksum == expected), "Check the deployment ZIP checksum."
     )
-    for name in ("Controller", "Finalizer", "Ingress"):
+    for name, handler in handlers(template).items():
         fn = aws("lambda", "get-function-configuration", function_name=ids[name])
+        require(fn.get("Handler") == handler, "Unexpected controller product.")
         require(
             fn["State"] == "Active"
             and fn["LastUpdateStatus"] == "Successful"
@@ -178,8 +187,6 @@ def main(action):
     require(stack or action == "install", "Controller stack absent.")
     source = TEMPLATE.read_bytes()
     template = yaml.load(source, Loader=yaml.BaseLoader)
-    if stack:
-        require(stack["Description"] == template["Description"], "Unexpected controller product.")
     if action == "uninstall":
         return uninstall(stack["StackId"], template)
     params = json.loads(Path(os.environ["OPENCI_PARAMETERS"]).read_text())
@@ -189,7 +196,7 @@ def main(action):
         "Supply all hosted template parameters in OPENCI_PARAMETERS.",
     )
     if action == "verify":
-        return verify(stack, params)
+        return verify(stack, params, template)
     require(action == "install", "Unknown controller command.")
     if stack:
         current = {p["ParameterKey"]: p["ParameterValue"] for p in stack["Parameters"]}
@@ -200,7 +207,7 @@ def main(action):
         )
         check_template(stack["StackId"], template)
     stack, checksum = install(params, stack, source)
-    verify(stack, params, checksum)
+    verify(stack, params, template, checksum)
 
 
 if __name__ == "__main__":

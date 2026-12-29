@@ -1,6 +1,7 @@
 """Exercise the operator commands with a recording AWS CLI, without cloud access."""
 
 import base64
+import copy
 import hashlib
 import json
 import os
@@ -77,7 +78,10 @@ def operator(tmp_path):
         "delete-stack": [{}],
         "head-object": [{"ChecksumSHA256": DIGEST}],
         "list-stack-resources": [{"StackResourceSummaries": resources}],
-        "get-function-configuration": [function.copy() for _ in range(3)],
+        "get-function-configuration": [
+            {**function, "Handler": template["Resources"][name]["Properties"]["Handler"]}
+            for name in ("Controller", "Finalizer", "Ingress")
+        ],
     }
     for name, body in {
         "aws": AWS,
@@ -120,12 +124,16 @@ def operator(tmp_path):
     return run, replies, stack
 
 
+def previous_stack(stack):
+    old = copy.deepcopy(stack)
+    next(p for p in old["Parameters"] if p["ParameterKey"] == "CodeKey")["ParameterValue"] = "old"
+    return old
+
+
 @pytest.mark.parametrize("upgrade", [False, True])
 def test_install(operator, upgrade):
     run, replies, stack = operator
-    old = json.loads(json.dumps(stack))
-    next(p for p in old["Parameters"] if p["ParameterKey"] == "CodeKey")["ParameterValue"] = "old"
-    replies["describe-stacks"].insert(0, {"Stacks": [old]} if upgrade else ABSENT)
+    replies["describe-stacks"].insert(0, {"Stacks": [previous_stack(stack)]} if upgrade else ABSENT)
     calls = run("install", ok=True)
     replies["describe-stacks"].pop(0)
     run("verify", ok=True, AWS_REGION="", AWS_DEFAULT_REGION="eu-west-1")
@@ -146,13 +154,42 @@ def test_install(operator, upgrade):
     }
 
 
-@pytest.mark.parametrize("failure", ["account", "foreign", "reused", "upload", "deploy", "wait"])
+@pytest.mark.parametrize("action", ["verify", "install", "uninstall"])
+@pytest.mark.parametrize("other_product", [False, True])
+def test_controller_identity(operator, action, other_product):
+    run, replies, current = operator
+    deployed = previous_stack(current) if action == "install" else current.copy()
+    template = replies["get-template"][0]
+    if other_product:
+        # Even the same description and resource types cannot authorize the other product.
+        template["TemplateBody"] = template["TemplateBody"].replace(
+            "openci_pulumi.hosted.", "openci_cf.hosted."
+        )
+        for fn in replies["get-function-configuration"]:
+            fn["Handler"] = fn["Handler"].replace("openci_pulumi.hosted.", "openci_cf.hosted.")
+    else:
+        # The original hosted template shipped with a capitalized product name.
+        deployed["Description"] = current["Description"].replace("openci-pulumi", "OpenCI-Pulumi")
+        template["TemplateBody"] = template["TemplateBody"].replace(
+            current["Description"], deployed["Description"]
+        )
+    replies["describe-stacks"] = [{"Stacks": [deployed]}]
+    if action == "install":
+        replies["describe-stacks"].append({"Stacks": [current]})
+    elif action == "uninstall":
+        replies["describe-stacks"].append(ABSENT)
+    calls = run(action, ok=not other_product, OPENCI_DELETE_STACK_ID=ARN)
+    if other_product:
+        assert not {"put-object", "create-stack", "update-stack", "delete-stack"}.intersection(
+            call[1] for call in calls
+        )
+
+
+@pytest.mark.parametrize("failure", ["account", "reused", "upload", "deploy", "wait"])
 def test_install_failure(operator, failure):
-    run, replies, stack = operator
+    run, replies, _ = operator
     if failure == "account":
         replies["get-caller-identity"] = [{"Account": "000000000000"}]
-    elif failure == "foreign":
-        stack["Description"] = "another controller"
     elif failure != "reused":
         replies["describe-stacks"].insert(0, ABSENT)
         replies[{"upload": "put-object", "deploy": "create-stack", "wait": "wait"}[failure]] = [
@@ -219,8 +256,6 @@ def test_uninstall(operator):
         "DeletionPolicy: Retain", "DeletionPolicy: Delete"
     )
     assert run("uninstall", OPENCI_DELETE_STACK_ID=ARN)[-1][1] == "get-template"
-    stack["Description"] = "another controller"
-    assert run("uninstall", OPENCI_DELETE_STACK_ID=ARN)[-1][1] == "describe-stacks"
 
 
 def test_clean_requires_exact_absence(operator):
