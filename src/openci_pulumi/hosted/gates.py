@@ -190,7 +190,7 @@ def issue(db, git, run, checked, target):
     }
     git.comment(
         intent["pr_number"],
-        f"OpenCI-Pulumi {intent['action']} `{checked['folders'][0]}` from plan `{checked['source_run_id']}`"
+        f"openci-pulumi {intent['action']} `{checked['folders'][0]}` from plan `{checked['source_run_id']}`"
         f" at `{intent['commit_hash']}`. Confirm within ten minutes with "
         f"`pulumi {intent['action']} confirm {token}`\n\n```json\n{json.dumps(block)}\n```",
     )

@@ -10,7 +10,7 @@ import urllib.request
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-# OpenCI-TF 9e128b2 docker/Dockerfile, same release as the engine.
+# openci-tf 9e128b2 docker/Dockerfile, same release as the engine.
 SOPS = "5488e32bc471de7982ad895dd054bbab3ab91c417a118426134551e9626e4e85"
 URL = "https://github.com/getsops/sops/releases/download/v3.9.4/sops-v3.9.4.linux.amd64"
 

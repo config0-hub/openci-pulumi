@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Target sessions for the two OpenCI-Pulumi demo stacks
+Description: Target sessions for the two openci-pulumi demo stacks
 Parameters:
   ControllerRoleArn: {Type: String}
   ExternalId: {Type: String, NoEcho: true, MinLength: 16}

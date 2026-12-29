@@ -206,7 +206,7 @@ def poll(db, run, folder):
 
 def summary(run, rows):
     action = run["action"]
-    text = f"OpenCI-Pulumi **{action} {run['status']}** · `{run['run_id']}` at `{run['commit_hash']}`"
+    text = f"openci-pulumi **{action} {run['status']}** · `{run['run_id']}` at `{run['commit_hash']}`"
     for position, row in enumerate(rows, 1):
         label = row.get("reason", row.get("outcome", row["status"]))
         prefix = (
@@ -397,4 +397,4 @@ def handler(event, context):
         return task(event)
     except Exception:
         # Avoid Lambda exception rendering of untrusted inputs and AWS messages.
-        raise RuntimeError("OpenCI-Pulumi workflow task failed") from None
+        raise RuntimeError("openci-pulumi workflow task failed") from None

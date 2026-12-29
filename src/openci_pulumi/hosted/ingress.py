@@ -17,7 +17,7 @@ from .github import ClosedPullRequest, GitHub, command, folders
 from .registry import Conflict, Registry, registration, run_id_for
 
 HELP = (
-    "OpenCI-Pulumi ignored this command. Start in column one and use one line with no trailing newline. "
+    "openci-pulumi ignored this command. Start in column one and use one line with no trailing newline. "
     "Use `pulumi plan FOLDER`, `pulumi plan --destroy FOLDER`, `pulumi drift FOLDER` or "
     "`pulumi report FOLDER`. After review use `pulumi apply FOLDER` or `pulumi destroy FOLDER` "
     "and then `pulumi apply confirm TOKEN` or `pulumi destroy confirm TOKEN`. "
@@ -109,7 +109,7 @@ def webhook(event, settings, raw):
             pr,
             comment["id"],
             "pull_request_not_open",
-            "OpenCI-Pulumi ignored this command because the pull request was closed or merged.",
+            "openci-pulumi ignored this command because the pull request was closed or merged.",
         )
     try:
         parsed = command(comment["body"])
