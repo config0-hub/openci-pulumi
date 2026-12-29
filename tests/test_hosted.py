@@ -1048,10 +1048,23 @@ def session_allows(policy, action, resource, context=None):
     return allowed
 
 
+def state_denies(bucket, prefixes=None):
+    """Render both roles' shared denies, optionally adapting the example to custom targets."""
+    demo = yaml.load(Path("infra/demo-roles.yaml").read_text(), TemplateLoader)["Resources"]
+    shared = demo["Shared"]["Properties"]
+    assert shared["Roles"] == [{"Ref": "Preview"}, {"Ref": "Execute"}]
+    statements = shared["PolicyDocument"]["Statement"]
+    denies = [stmt for stmt in statements if stmt["Effect"] == "Deny"]
+    if prefixes:
+        example = json.dumps(denies[0])
+        denies = [json.loads(example.replace("messages", prefix)) for prefix in prefixes]
+    for stmt in denies:
+        stmt["Resource"] = stmt["Resource"]["Sub"].replace("${StateBucket}", bucket)
+    return denies
+
+
 @pytest.mark.parametrize("action", ["plan", "plan --destroy", "drift", "report"])
 def test_swapped_roles_limit_actual_execute_grants(host, monkeypatch, action):
-    # Include a sibling outside the pipeline in the same dedicated bucket.
-    host.settings["targets"]["examples/other"] = dict(host.target, prefix="other")
     roles = host.settings["roles"]
     roles["preview"], roles["execute"] = roles["execute"], roles["preview"]
     monkeypatch.setenv("PREVIEW_ROLE_ARN", roles["preview"])
@@ -1076,6 +1089,8 @@ def test_swapped_roles_limit_actual_execute_grants(host, monkeypatch, action):
         backend = f"{bucket}/{prefix}/.pulumi"
         state_grants = []
         for stmt in shared + execute:
+            if stmt["Effect"] == "Deny":
+                continue
             condition = stmt.get("Condition", {}).get("StringEquals", {})
             if condition.get("aws:PrincipalTag/PulumiPrefix", prefix) != prefix:
                 continue
@@ -1104,34 +1119,81 @@ def test_swapped_roles_limit_actual_execute_grants(host, monkeypatch, action):
             assert not session_allows(policy, api, "*")
         for api in ("ec2:DescribeInstances", "dynamodb:DescribeTable", "rds:DescribeDBInstances"):
             assert session_allows(policy, api, "*")
-        for api in ("s3:GetObject", "s3:GetObjectVersion"):
-            assert session_allows(policy, api, "arn:aws:s3:::app-workload/index.html")
-            assert session_allows(policy, api, backend + "/stacks/project/stack.json")
-            for sibling in {"messages", "settings", "other"} - {prefix}:
-                assert not session_allows(policy, api, f"{bucket}/{sibling}/.pulumi/stacks/private")
         assert not session_allows(policy, "sqs:ReceiveMessage", "*")
+        policy["Statement"].extend(state_denies("pulumistate"))
+        tag = {"aws:PrincipalTag/PulumiPrefix": session["Tags"][0]["Value"]}
+        for api in ("s3:GetObject", "s3:GetObjectVersion"):
+            assert session_allows(policy, api, "arn:aws:s3:::app-workload/index.html", tag)
+            assert session_allows(policy, api, backend + "/stacks/project/stack.json", tag)
+        # Even a broad grant cannot override the attached role's sibling denies.
+        policy["Statement"].append({"Effect": "Allow", "Action": "*", "Resource": "*"})
+        sibling = "settings" if prefix == "messages" else "messages"
+        for api in ("s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObjectVersion"):
+            assert not session_allows(policy, api, f"{bucket}/{sibling}/.pulumi/stacks/private", tag)
 
 
-def test_sibling_state_isolation_with_many_long_prefixes():
-    job = dict(identity=IDENTITY, region=REGION, account=ACCOUNT)
-    bucket = "arn:aws:s3:::pulumistate"
-    prefixes = ["message", "messages2", *[f"project-{n}-" + "a" * 50 for n in range(40)]]
-    targets = [{"identity": "pulumistate/" + prefix} for prefix in prefixes]
-    policy = session_policy(transport.inspection_session(job, targets))
-    for prefix in prefixes:
-        assert not session_allows(policy, "s3:GetObject", f"{bucket}/{prefix}/.pulumi/stacks/index")
-    assert session_allows(policy, "s3:GetObject", f"{bucket}/messages/.pulumi/stacks/index")
-    assert session_allows(policy, "s3:GetObject", "arn:aws:s3:::app-workload/project-1/index.html")
+@pytest.mark.parametrize("count", [10, 11, 20])
+def test_workload_reads_survive_adding_siblings(host, count):
+    bucket = "acme-pulumi-state-123456789012-us-east-1"
+    names = (
+        "website api billing catalog data events frontend gateway iam jobs logs "
+        "metrics network orders payments queues reports storage tasks users"
+    ).split()
+    host.settings["state_bucket"] = bucket
+    host.target["prefix"] = "production-website"
+    host.settings["targets"] = {FOLDER: host.target}
+    for name in names[1:count]:
+        host.settings["targets"]["examples/" + name] = dict(host.target, prefix="production-" + name)
+    assume = host.assume
+    sessions = []
+
+    def capture(**kwargs):
+        sessions.append(kwargs)
+        return assume(**kwargs)
+
+    host.assume = capture
+    host.run("pulumi drift " + FOLDER)
+    host.run("pulumi plan " + FOLDER)
+    assert len(sessions) == 2
+    prefixes = [target["prefix"] for target in host.settings["targets"].values()]
+    denies = state_denies(bucket, prefixes)
+    job = dict(identity=bucket + "/" + prefixes[0], region=REGION, account=ACCOUNT)
+    for session in sessions:
+        assert session["Policy"] == transport.inspection_session(job)["Policy"]
+        policy = session_policy(session)
+        policy["Statement"].extend(denies)
+        tag = {"aws:PrincipalTag/PulumiPrefix": session["Tags"][0]["Value"]}
+        for api in ("s3:GetObject", "s3:GetObjectVersion"):
+            assert session_allows(policy, api, "arn:aws:s3:::app-workload/index.html", tag)
+            for prefix in prefixes:
+                state = f"arn:aws:s3:::{bucket}/{prefix}/.pulumi/stacks/index"
+                assert session_allows(policy, api, state, tag) is (prefix == prefixes[0])
+        for api in ("s3:PutObject", "s3:DeleteObject"):
+            assert not session_allows(policy, api, "arn:aws:s3:::app-workload/index.html")
+    host.run("pulumi apply " + FOLDER)
+    assert host.token() and not host.mutations
 
 
-def test_session_never_truncates_sibling_protection_at_sts_limit():
-    job = dict(identity=IDENTITY, region=REGION, account=ACCOUNT)
-    targets = [{"identity": "pulumistate/" + char} for char in "abcdefghijklmnopqrstuvwxyz0123456789"]
-    policy = session_policy(transport.inspection_session(job, targets))
-    for target in targets:
-        state = f"arn:aws:s3:::{target['identity']}/.pulumi/stacks/index"
-        assert not session_allows(policy, "s3:GetObject", state)
-    assert session_allows(policy, "s3:GetObject", f"arn:aws:s3:::{IDENTITY}/.pulumi/meta.yaml")
+def test_attached_denies_isolate_overlapping_custom_prefixes():
+    bucket = "b" * 63
+    prefixes = ["ap", "app", "apps", "app2", "App_2"]
+    prefixes.extend(f"project-{n:02}-" + "a" * 53 for n in range(15))
+    policy = {"Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}
+    policy["Statement"].extend(state_denies(bucket, prefixes))
+    for selected in prefixes:
+        tag = {"aws:PrincipalTag/PulumiPrefix": selected}
+        for prefix in prefixes:
+            for api in ("s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject"):
+                lock = f"arn:aws:s3:::{bucket}/{prefix}/.pulumi/locks/file"
+                assert session_allows(policy, api, lock, tag) is (selected == prefix)
+                assert session_allows(policy, api, lock.replace(bucket, "app-workload"), tag)
+
+
+def test_inspection_session_size_bound():
+    job = dict(identity="b" * 63 + "/" + "p" * 64, region="ap-southeast-2", account=ACCOUNT)
+    session_policy(transport.inspection_session(job))
+    with pytest.raises(Failure, match="Inspection session policy too large"):
+        transport.inspection_session(dict(job, region="aa-" + "a" * 150 + "-1"))
 
 
 @pytest.mark.parametrize("action", ["drift", "plan --destroy"])

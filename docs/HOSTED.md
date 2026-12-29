@@ -149,12 +149,24 @@ python3 -m zipfile -e dist/source.zip build/setup
    The provider needs `s3:GetObject` even for [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)
    during drift and preview lookups.
 
-   Keep the state bucket dedicated and both roles' state grants scoped to
-   the tagged prefix, including after retiring a stack. The session also
-   denies object and version reads under other registered prefixes, even
-   outside the selected pipeline. If the grouped prefixes would exceed the
-   STS session policy size limit, object reads remain restricted to the
-   selected backend. Check this limit for large registrations using S3 workloads.
+   **Before upgrading the controller or adding a target**, update both roles.
+   Keep the state bucket dedicated and scope state grants to the tagged prefix.
+   In the template's shared policy, repeat the explicit deny for every reserved
+   prefix. Use the same literal prefix in the bucket path and the
+   `StringNotEquals` test against `aws:PrincipalTag/PulumiPrefix`. This blocks
+   other stacks' object and version reads, puts and deletes even with a broad
+   workload grant. Retain the deny after retiring a stack. Custom roles need
+   equivalent isolation. Verify both roles before enabling runs.
+
+   The controller sends only the selected backend in the session policy.
+   Adding siblings leaves the workload read permissions and session size
+   unchanged. The controller rejects an inline policy plus managed ARN above
+   [2,048 characters](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html).
+   A 63-character bucket and 64-character prefix use 1,659 in `ap-southeast-2`.
+   Check the rendered role policies separately against the
+   [10,240-character aggregate inline limit per role](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html).
+   If the policy update fails, leave the new target disabled until both roles
+   protect its prefix.
 
    Inspection needs KMS decrypt for Pulumi secrets. If the bucket uses
    SSE-KMS, verify existing role and key grants for decrypt and
