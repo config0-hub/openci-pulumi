@@ -40,6 +40,39 @@ def test_previous_success_without_publication_evidence_cannot_be_confirmed(host)
     assert not host.mutations
 
 
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+@pytest.mark.parametrize("timeout", [False, True])
+def test_skipped_mutation_summary_records_failure_without_resend(host, action, timeout):
+    plan = "plan" if action == "apply" else "plan --destroy"
+    host.run(f"pulumi {plan} {FOLDER}")
+    host.run(f"pulumi {action} {FOLDER}")
+    token = host.token()
+    host.run_id = host.accept(host.hook(f"pulumi {action} confirm {token}"))["run_id"]
+    host.now += host.step("prepare")["wait"]
+    assert host.step("submit", folder=FOLDER)["pending"]
+    if timeout:
+        trigger = host.requests[-1]["trigger_id"]
+        raw = dict(
+            trigger_id=trigger, status="failed", steps=[], error="codebuild_timed_out_without_result"
+        )
+        host.s3.put_object(Bucket="results", Key=trigger + "/done", Body=json.dumps(raw).encode())
+    else:
+        host.engine(host.requests[-1])
+    assert not host.step("poll", folder=FOLDER)["pending"]
+    before = len(host.comments)
+    trigger_id = host.settings["trigger_id"]
+    host.settings["trigger_id"] = "other"
+    host.step("finish")
+    host.settings["trigger_id"] = trigger_id
+    host.step("finish")
+    run = host.db.get("run#" + host.run_id)
+    assert run["status"] == ("infrastructure_error" if timeout else "succeeded")
+    assert (host.db.get("stack#" + IDENTITY).get("owner") == host.run_id) is timeout
+    assert host.db.get("intent#" + token)["used"] and len(host.requests) == 2
+    assert len(host.comments) == before
+    assert run.get("notification_failed") is True
+
+
 @pytest.mark.parametrize("action,folder", [("apply", FOLDER), ("destroy", OTHER)])
 def test_intent_shows_selected_preview_before_single_use_token(host, action, folder):
     execute = host.execute

@@ -137,16 +137,23 @@ python3 -m zipfile -e dist/source.zip build/setup
    review types and key policies for other projects. Verify effective grants
    including boundaries and resource policies before use.
 
-   For plan, destroy preview, drift and report the controller also supplies an
-   [inline STS session policy](../src/openci_pulumi/hosted/transport.py).
-   Even if both ARN mappings are reversed, it permits writes only to
-   `s3://<registered bucket>/<prefix>/.pulumi/locks/*`. It allows bucket
-   location and listing, backend reads under that prefix's `.pulumi/`,
-   caller identity, KMS decrypt and the SQS and SSM reads in the role template.
-   Role grants still determine which queues, parameters and keys are visible.
-   Custom role names, projects and prefixes need no controller mapping.
-   For other provider calls, review and extend the explicit read actions in
-   `inspection_policy` alongside the target policies and rebuild the controller.
+   For plan, destroy preview, drift and report the controller combines the
+   AWS managed [ReadOnlyAccess](https://docs.aws.amazon.com/aws-managed-policy/latest/reference/ReadOnlyAccess.html)
+   policy with an [inline session policy](../src/openci_pulumi/hosted/transport.py).
+   Both apply only to the assumed session. Existing role grants still limit
+   provider inspection, including EC2 Describe calls for other projects.
+   Check the managed policy and restrict the role's access to sensitive data.
+   The inline policy excludes SQS message receipt, limits S3 object downloads
+   to the selected backend and denies S3 puts and deletes outside
+   `s3://<registered bucket>/<prefix>/.pulumi/locks/*`.
+
+   Inspection needs KMS decrypt for Pulumi secrets. If the bucket uses
+   SSE-KMS, verify existing role and key grants for decrypt and
+   `kms:GenerateDataKey` on its encryption key. The session permits data-key
+   generation only through regional S3 with the lock object ARN or, for
+   [S3 Bucket Keys](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingKMSEncryption.html#encryption-context),
+   the registered bucket ARN as encryption context. S3 still enforces the
+   lock path in both cases. The demo template supplies no data-key grant.
    A denied assumption or missing read grant has no unrestricted fallback.
    Keep the separate preview role and check both mappings against role outputs.
    The session policy covers the supplied credentials only. It cannot isolate
@@ -443,6 +450,8 @@ external execution service is aws-execution-engine `2635b40` contract 5.2.
    The existing registry grants cover these [transactional writes](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html).
    A failed PR preview publication blocks authorization. For an executed
    mutation, inspect `notification_failed` and the terminal registry evidence.
+   If the repo or trigger no longer matches at Finish, the controller flags the
+   skipped mutation reply without changing the outcome or retrying the POST.
 
 On a caught workflow failure, Abort records the terminal outcome and handles
 locks before attempting a PR summary. Finish and Abort reserve a single reply

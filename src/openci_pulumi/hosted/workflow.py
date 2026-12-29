@@ -388,6 +388,9 @@ def finish(db, git, run, failure=None):
                 run["review_published"] = True
         except (Failure, HTTPException, OSError, ValueError, RuntimeError, BotoCoreError, ClientError):
             run["notification_failed"] = True
+    elif git and "confirm" in run and run["ingress_source"] == "github":
+        # Finish skipped a mutation reply because registration no longer matches.
+        run["notification_failed"] = True
     if preview and run["ingress_source"] == "github" and run["status"] == "succeeded":
         if not run.get("review_published"):
             run.update(status="failed", notification_failed=True)

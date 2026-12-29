@@ -1000,11 +1000,40 @@ def test_cloudformation_has_no_nulls(template):
     yaml.load(template.read_text(), TemplateLoader)
 
 
-def session_allows(policy, action, resource):
-    """Intersect a role grant with the controller's unconditional session statements."""
+def session_policy(session):
+    from moto.iam.aws_managed_policies import aws_managed_policies_data
+
+    policy = json.loads(session["Policy"])
+    arns = session.get("PolicyArns", [])
+    assert len(session["Policy"]) + sum(len(entry["arn"]) for entry in arns) <= 2048
+    for entry in arns:
+        assert entry == {"arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}
+        managed = json.loads(aws_managed_policies_data)["ReadOnlyAccess"]["Document"]
+        policy["Statement"].extend(managed["Statement"])
+    return policy
+
+
+def matches_context(conditions, context):
+    for operator, fields in conditions.items():
+        assert operator in ("StringEquals", "StringLike", "StringNotEquals", "StringNotLike")
+        for field, patterns in fields.items():
+            value = context.get(field, "")
+            if isinstance(patterns, str):
+                patterns = [patterns]
+            match = (
+                any(fnmatchcase(value, p) for p in patterns) if "Like" in operator else value in patterns
+            )
+            if match == ("Not" in operator):
+                return False
+    return True
+
+
+def session_allows(policy, action, resource, context=None):
+    """Check the session side of an existing role grant, including explicit denies."""
     allowed = False
     for statement in policy["Statement"]:
-        assert "Condition" not in statement
+        if not matches_context(statement.get("Condition", {}), context or {}):
+            continue
         for field, value in (("Action", action), ("Resource", resource)):
             negative = "Not" + field
             patterns = statement[negative] if negative in statement else statement[field]
@@ -1039,8 +1068,8 @@ def test_swapped_roles_limit_actual_execute_grants(host, monkeypatch, action):
     execute = demo["Execute"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
     for prefix in ("messages", "settings"):
         session = sessions[prefix]
-        assert session["RoleArn"] == roles["preview"] and len(session["Policy"]) <= 2048
-        policy = json.loads(session["Policy"])
+        assert session["RoleArn"] == roles["preview"]
+        policy = session_policy(session)
         bucket = "arn:aws:s3:::pulumistate"
         backend = f"{bucket}/{prefix}/.pulumi"
         for stmt in shared + execute:
@@ -1065,6 +1094,53 @@ def test_swapped_roles_limit_actual_execute_grants(host, monkeypatch, action):
             assert not session_allows(policy, api, "arn:aws:s3:::workload/file")
         for api in ("ec2:RunInstances", "iam:PassRole", "sts:AssumeRole", "kms:ScheduleKeyDeletion"):
             assert not session_allows(policy, api, "*")
+        for api in ("ec2:DescribeInstances", "dynamodb:DescribeTable", "rds:DescribeDBInstances"):
+            assert session_allows(policy, api, "*")
+        assert not session_allows(policy, "s3:GetObject", bucket + "/other/.pulumi/stacks/private")
+        assert not session_allows(policy, "sqs:ReceiveMessage", "*")
+
+
+@pytest.mark.parametrize("action", ["drift", "plan --destroy"])
+def test_sse_kms_lock_session(host, action):
+    sessions = []
+    assume = host.assume
+
+    def capture(**kwargs):
+        sessions.append(kwargs)
+        return assume(**kwargs)
+
+    host.assume = capture
+    host.run(f"pulumi {action} {FOLDER}")
+    policy = session_policy(sessions[0])
+    bucket = "arn:aws:s3:::pulumistate"
+    lock = bucket + "/messages/.pulumi/locks/organization/project/stack/id.json"
+    checkpoint = bucket + "/messages/.pulumi/stacks/project/stack.json"
+    key = f"arn:aws:kms:{REGION}:{ACCOUNT}:key/bucket-encryption"
+    generate = "kms:GenerateDataKey"
+    via = {"kms:ViaService": f"s3.{REGION}.amazonaws.com"}
+    field = "kms:EncryptionContext:aws:s3:arn"
+    assert session_allows(policy, "s3:PutObject", lock)
+    assert session_allows(policy, "kms:Decrypt", key)
+    for arn in (lock, bucket):  # SSE-KMS without and with S3 Bucket Keys
+        assert session_allows(policy, generate, key, {**via, field: arn})
+        assert not session_allows(
+            policy, generate, key.replace(ACCOUNT, "999999999999"), {**via, field: arn}
+        )
+    # Even a direct grant to the session cannot override these explicit denies.
+    policy["Statement"].append({"Effect": "Allow", "Action": "*", "Resource": "*"})
+    for context in [
+        {},
+        via,
+        {field: lock},
+        {**via, field: checkpoint},
+        {**via, field: lock.replace("/messages/", "/settings/")},
+        {**via, field: "arn:aws:s3:::other"},
+        {"kms:ViaService": "s3.us-west-2.amazonaws.com", field: lock},
+    ]:
+        assert not session_allows(policy, generate, key, context)
+    for api in ("s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"):
+        assert not session_allows(policy, api, checkpoint)
+        assert not session_allows(policy, api, "arn:aws:s3:::workload/file")
 
 
 def test_custom_roles_and_prefix_keep_inspection_locks_and_authorized_update(host, monkeypatch):
@@ -1072,7 +1148,10 @@ def test_custom_roles_and_prefix_keep_inspection_locks_and_authorized_update(hos
         role = f"arn:aws:iam::{ACCOUNT}:role/team/{name}"
         host.settings["roles"][lane] = role
         monkeypatch.setenv(lane.upper() + "_ROLE_ARN", role)
-    host.target["prefix"] = "custom"
+    # Exercise the STS policy size limit at maximum registered path lengths.
+    host.settings["state_bucket"] = "b" * 63
+    host.target["prefix"] = "p" * 64
+    identity = host.settings["state_bucket"] + "/" + host.target["prefix"]
     assume = host.assume
     sessions = []
 
@@ -1085,9 +1164,10 @@ def test_custom_roles_and_prefix_keep_inspection_locks_and_authorized_update(hos
     host.run("pulumi apply " + FOLDER)
     host.run("pulumi apply confirm " + host.token())
     read, write = sessions
-    policy = json.loads(read["Policy"])
-    assert session_allows(policy, "s3:PutObject", "arn:aws:s3:::pulumistate/custom/.pulumi/locks/test")
-    assert "Policy" not in write and host.mutations == [("pulumistate/custom", "apply")]
+    policy = session_policy(read)
+    assert session_allows(policy, "s3:PutObject", f"arn:aws:s3:::{identity}/.pulumi/locks/test")
+    assert not {"Policy", "PolicyArns"}.intersection(write)
+    assert host.mutations == [(identity, "apply")]
 
 
 def test_template_routes_workflow_failures_and_roles():

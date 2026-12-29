@@ -26,38 +26,41 @@ from .engine import (
 from .evidence import ERRORS, MUTATIONS, validate
 
 
-def inspection_policy(identity):
-    """Cap even an execution role at inspection and this backend's native locks."""
-    bucket, _ = identity.split("/")
+def inspection_session(job):
+    """Intersect role grants with AWS inspection plus this backend's native locks."""
+    identity = job["identity"]
+    bucket = "arn:aws:s3:::" + identity.split("/")[0]
     backend = f"arn:aws:s3:::{identity}/.pulumi"
     locks = backend + "/locks/*"
-    lock_writes = ["s3:PutObject", "s3:DeleteObject"]
-    listing = ["s3:GetBucketLocation", "s3:ListBucket"]
-    reads = [
-        "sts:GetCallerIdentity",
-        "kms:Decrypt",
-        "sqs:GetQueueUrl",
-        "sqs:GetQueueAttributes",
-        "sqs:ListQueueTags",
-        "ssm:DescribeParameters",
-        "ssm:GetParameter",
-        "ssm:GetParameters",
-        "ssm:ListTagsForResource",
-    ]
-    # Explicit denies also cover grants made directly to a session.
+    via = {"kms:ViaService": f"s3.{job['region']}.amazonaws.com"}
+    # S3 Bucket Keys use the bucket ARN instead of the lock object's ARN.
+    context = {"kms:EncryptionContext:aws:s3:arn": [locks, bucket]}
+    generate = {"Action": "kms:GenerateDataKey", "Resource": "*"}
     statements = [
-        {"Effect": "Allow", "Action": reads, "Resource": "*"},
-        {"Effect": "Allow", "Action": listing, "Resource": f"arn:aws:s3:::{bucket}"},
-        {"Effect": "Allow", "Action": "s3:GetObject", "Resource": backend + "/*"},
-        {"Effect": "Allow", "Action": lock_writes, "Resource": locks},
+        {"Effect": "Allow", "Action": "kms:Decrypt", "Resource": "*"},
+        {"Effect": "Allow", "Action": ["s3:PutObject", "s3:DeleteObject"], "Resource": locks},
+        {"Effect": "Deny", "Action": ["s3:Put*", "s3:Delete*"], "NotResource": locks},
         {
             "Effect": "Deny",
-            "NotAction": [*reads, *listing, "s3:GetObject", *lock_writes],
-            "Resource": "*",
+            "Action": ["s3:GetObject", "s3:GetObjectVersion"],
+            "NotResource": backend + "/*",
         },
-        {"Effect": "Deny", "Action": lock_writes, "NotResource": locks},
+        # ReadOnlyAccess includes receiving messages, which changes queue visibility.
+        {"Effect": "Deny", "Action": "sqs:ReceiveMessage", "Resource": "*"},
+        {
+            **generate,
+            "Effect": "Allow",
+            "Resource": f"arn:aws:kms:{job['region']}:{job['account']}:key/*",
+            "Condition": {"StringEquals": via, "StringLike": context},
+        },
+        # Separate denies so either missing or mismatched condition blocks key generation.
+        {**generate, "Effect": "Deny", "Condition": {"StringNotEquals": via}},
+        {**generate, "Effect": "Deny", "Condition": {"StringNotLike": context}},
     ]
-    return json.dumps({"Version": "2012-10-17", "Statement": statements}, separators=(",", ":"))
+    return {
+        "PolicyArns": [{"arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}],
+        "Policy": json.dumps({"Version": "2012-10-17", "Statement": statements}, separators=(",", ":")),
+    }
 
 
 def target_session(settings, job):
@@ -84,7 +87,7 @@ def credentials(settings, job, timeout):
         "Invalid session",
     )
     role, expected = target_session(settings, job)
-    policy = {} if job["action"] in MUTATIONS else {"Policy": inspection_policy(job["identity"])}
+    policy = {} if job["action"] in MUTATIONS else inspection_session(job)
     session = boto3.client("sts").assume_role(
         RoleArn=role,
         RoleSessionName=job["execution_id"],
