@@ -37,7 +37,11 @@ def inspection_session(job):
     context = {"kms:EncryptionContext:aws:s3:arn": [locks, bucket]}
     generate = {"Action": "kms:GenerateDataKey", "Resource": "*"}
     statements = [
-        {"Effect": "Allow", "Action": "kms:Decrypt", "Resource": "*"},
+        {
+            "Effect": "Allow",
+            "Action": ["kms:Decrypt", "secretsmanager:GetSecretValue"],
+            "Resource": "*",
+        },
         {"Effect": "Allow", "Action": ["s3:PutObject", "s3:DeleteObject"], "Resource": locks},
         {"Effect": "Deny", "Action": ["s3:Put*", "s3:Delete*"], "NotResource": locks},
         # ReadOnlyAccess includes receiving messages, which changes queue visibility.

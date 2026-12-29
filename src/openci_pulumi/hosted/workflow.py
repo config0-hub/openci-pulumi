@@ -11,7 +11,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from ..results import Failure, require
 from . import gates, transport
-from .engine import ResourceRefused
+from .engine import FINALIZER_ERRORS, ResourceRefused
 from .evidence import BINDING, COMMAND_ERRORS
 from .github import COMMENT_LIMIT, GitHub
 from .registry import Registry, folder_key, registration
@@ -283,7 +283,7 @@ def guidance(run, rows):
         return advice + " Reproduce privately in an isolated preview."
     if action in gates.GRACE and any(row.get("dispatch_possible") for row in rows):
         return "Check for partial changes and reconcile state before a new preview."
-    if "Engine job failed" in reasons or "Pulumi job failed" in reasons:
+    if reasons & {"Engine job failed", "Pulumi job failed", *FINALIZER_ERRORS}:
         return "Check the engine job, pinned dependencies and stack setup privately."
     return ""
 

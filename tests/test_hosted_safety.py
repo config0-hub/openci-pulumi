@@ -134,11 +134,23 @@ def test_drift_advice_keeps_existing_approval_choice(host, failed):
     assert host.mutations == [(IDENTITY, "apply")]
 
 
-@pytest.mark.parametrize("action", ["plan", "apply", "destroy"])
+@pytest.mark.parametrize(
+    "action,label",
+    [
+        ("plan", "codebuild_timed_out_without_result"),
+        ("plan --destroy", "codebuild_stopped_without_result"),
+        ("drift", "codebuild_failed_without_result"),
+        ("report", "codebuild_succeeded_without_result"),
+        ("plan", "codebuild_terminal_result_missing"),
+        ("apply", "codebuild_timed_out_without_result"),
+        ("destroy", "codebuild_timed_out_without_result"),
+    ],
+)
 @pytest.mark.parametrize("size", [10, 4096, 1000000])
-def test_engine_fallback_redacts_context_and_retains_uncertain_owner(host, action, size):
-    command = "pulumi plan " + FOLDER
-    if action != "plan":
+def test_engine_fallback_redacts_context_and_retains_uncertain_owner(host, action, label, size):
+    mutation = action in ("apply", "destroy")
+    command = f"pulumi {action} {FOLDER}"
+    if mutation:
         host.run("pulumi plan " + ("--destroy " if action == "destroy" else "") + FOLDER)
         host.run(f"pulumi {action} {FOLDER}")
         command = f"pulumi {action} confirm " + host.token()
@@ -146,7 +158,6 @@ def test_engine_fallback_redacts_context_and_retains_uncertain_owner(host, actio
     host.now += host.step("prepare")["wait"]
     assert host.step("submit", folder=FOLDER)["pending"]
     trigger = host.requests[-1]["trigger_id"]
-    label = "codebuild_timed_out_without_result"
     context = {"Error": "States.Timeout", "Cause": "private-data" + "x" * size}
     raw = {
         "trigger_id": trigger,
@@ -159,8 +170,17 @@ def test_engine_fallback_redacts_context_and_retains_uncertain_owner(host, actio
     assert not host.step("poll", folder=FOLDER)["pending"]
     host.step("finish")
     row = host.db.get("run#" + host.run_id, folder_key(FOLDER))
-    uncertain = action != "plan" or size == 1000000
+    uncertain = mutation or size == 1000000
     assert row["status"] == ("infrastructure_error" if uncertain else "failed")
     assert ("oversized" if size == 1000000 else label) in row["reason"]
     assert (host.db.get("stack#" + IDENTITY).get("owner") == host.run_id) is uncertain
     assert "private-data" not in str([host.db.table.scan(), host.comments])
+    if uncertain:
+        assert "Do not resubmit" in host.comments[-1]
+    else:
+        assert label in host.comments[-1]
+        assert (
+            "Check the engine job, pinned dependencies and stack setup privately." in host.comments[-1]
+        )
+        if action == "drift":
+            assert "a fresh preview" in host.comments[-1]

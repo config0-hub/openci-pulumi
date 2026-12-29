@@ -1119,6 +1119,11 @@ def test_swapped_roles_limit_actual_execute_grants(host, monkeypatch, action):
             assert not session_allows(policy, api, "*")
         for api in ("ec2:DescribeInstances", "dynamodb:DescribeTable", "rds:DescribeDBInstances"):
             assert session_allows(policy, api, "*")
+        # A custom role can permit SecretVersion refresh and get_secret_version lookups.
+        secret = f"arn:aws:secretsmanager:{REGION}:{ACCOUNT}:secret:app-db-ABC123"
+        assert session_allows(policy, "secretsmanager:GetSecretValue", secret)
+        for api in ("PutSecretValue", "UpdateSecret", "DeleteSecret", "RotateSecret"):
+            assert not session_allows(policy, "secretsmanager:" + api, secret)
         assert not session_allows(policy, "sqs:ReceiveMessage", "*")
         policy["Statement"].extend(state_denies("pulumistate"))
         tag = {"aws:PrincipalTag/PulumiPrefix": session["Tags"][0]["Value"]}
@@ -1323,6 +1328,7 @@ def test_template_routes_workflow_failures_and_roles():
     assert resources["Runs"]["Properties"]["AuthorizationType"] == "AWS_IAM"
     assert resources["Webhook"]["Properties"]["RouteKey"] == "POST /webhook"
     demo = yaml.load(Path("infra/demo-roles.yaml").read_text(), TemplateLoader)["Resources"]
+    assert "secretsmanager:GetSecretValue" not in str(demo)
     (preview,) = demo["Preview"]["Properties"]["Policies"]
     (lock,) = preview["PolicyDocument"]["Statement"]
     assert lock["Action"] == ["s3:PutObject", "s3:DeleteObject"]

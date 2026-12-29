@@ -143,6 +143,14 @@ python3 -m zipfile -e dist/source.zip build/setup
    Both apply only to the assumed session. Existing role grants still limit
    provider inspection, including EC2 Describe calls for other projects.
    Check the managed policy and restrict the role's access to sensitive data.
+
+   The session also permits role-authorized
+   [`secretsmanager:GetSecretValue`](https://docs.aws.amazon.com/secretsmanager/latest/apireference/API_GetSecretValue.html)
+   for secret version lookups and drift checks. The demo roles have no such
+   grant. Role authors must limit reads to the secret ARNs each project needs
+   and check any associated KMS decrypt grants. Preview code can read those
+   values. Keep them out of logs and outputs.
+
    The inline policy excludes SQS message receipt and denies S3 puts and
    deletes outside `s3://<registered bucket>/<prefix>/.pulumi/locks/*`.
    Workload buckets can retain role-authorized object and version reads.
@@ -162,7 +170,7 @@ python3 -m zipfile -e dist/source.zip build/setup
    Adding siblings leaves the workload read permissions and session size
    unchanged. The controller rejects an inline policy plus managed ARN above
    [2,048 characters](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html).
-   A 63-character bucket and 64-character prefix use 1,659 in `ap-southeast-2`.
+   A 63-character bucket and 64-character prefix use 1,693 in `ap-southeast-2`.
    Check the rendered role policies separately against the
    [10,240-character aggregate inline limit per role](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html).
    If the policy update fails, leave the new target disabled until both roles
