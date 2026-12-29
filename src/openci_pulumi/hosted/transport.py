@@ -15,8 +15,49 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from ..results import MARKER, require
-from .engine import ResourceRefused, seal, validate_ack, validate_result, validate_timeout
+from .engine import (
+    FINALIZER_ERRORS,
+    ResourceRefused,
+    seal,
+    validate_ack,
+    validate_result,
+    validate_timeout,
+)
 from .evidence import ERRORS, MUTATIONS, validate
+
+
+def inspection_policy(identity):
+    """Cap even an execution role at inspection and this backend's native locks."""
+    bucket, _ = identity.split("/")
+    backend = f"arn:aws:s3:::{identity}/.pulumi"
+    locks = backend + "/locks/*"
+    lock_writes = ["s3:PutObject", "s3:DeleteObject"]
+    listing = ["s3:GetBucketLocation", "s3:ListBucket"]
+    reads = [
+        "sts:GetCallerIdentity",
+        "kms:Decrypt",
+        "sqs:GetQueueUrl",
+        "sqs:GetQueueAttributes",
+        "sqs:ListQueueTags",
+        "ssm:DescribeParameters",
+        "ssm:GetParameter",
+        "ssm:GetParameters",
+        "ssm:ListTagsForResource",
+    ]
+    # Explicit denies also cover grants made directly to a session.
+    statements = [
+        {"Effect": "Allow", "Action": reads, "Resource": "*"},
+        {"Effect": "Allow", "Action": listing, "Resource": f"arn:aws:s3:::{bucket}"},
+        {"Effect": "Allow", "Action": "s3:GetObject", "Resource": backend + "/*"},
+        {"Effect": "Allow", "Action": lock_writes, "Resource": locks},
+        {
+            "Effect": "Deny",
+            "NotAction": [*reads, *listing, "s3:GetObject", *lock_writes],
+            "Resource": "*",
+        },
+        {"Effect": "Deny", "Action": lock_writes, "NotResource": locks},
+    ]
+    return json.dumps({"Version": "2012-10-17", "Statement": statements}, separators=(",", ":"))
 
 
 def target_session(settings, job):
@@ -43,12 +84,14 @@ def credentials(settings, job, timeout):
         "Invalid session",
     )
     role, expected = target_session(settings, job)
+    policy = {} if job["action"] in MUTATIONS else {"Policy": inspection_policy(job["identity"])}
     session = boto3.client("sts").assume_role(
         RoleArn=role,
         RoleSessionName=job["execution_id"],
         ExternalId=external,
         Tags=[{"Key": "PulumiPrefix", "Value": job["identity"].split("/")[1]}],
         DurationSeconds=max(900, timeout + 600),
+        **policy,
     )["Credentials"]
     target = {
         "aws_access_key_id": session["AccessKeyId"],
@@ -189,13 +232,17 @@ def collect(row):
 def proof(row, raw):
     validate_result(raw, row["execution_id"])
     if raw["status"] == "failed":
+        reason = "Engine job failed"
+        if not raw["steps"]:
+            label = raw["error"].partition(":")[0]
+            if label in FINALIZER_ERRORS:
+                reason = label
         # A finalizer fallback or timeout alone cannot prove a running
         # mutation has actually stopped. Leave its owner in place.
         require(
             row["action"] not in MUTATIONS or (raw["steps"] and "error" not in raw),
-            "Uncertain mutation result",
+            f"Uncertain mutation result ({reason})",
         )
-        reason = "Engine job failed"
         if raw["steps"]:
             output = raw["steps"][0]["output"].strip()
             if output == "Bootstrap failed":

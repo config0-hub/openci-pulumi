@@ -5,6 +5,7 @@ import hmac
 import json
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from fnmatch import fnmatchcase
 from pathlib import Path
 from threading import Event
 
@@ -997,6 +998,96 @@ TemplateLoader.add_constructor(
 @pytest.mark.parametrize("template", sorted(Path("infra").glob("*.yaml")))
 def test_cloudformation_has_no_nulls(template):
     yaml.load(template.read_text(), TemplateLoader)
+
+
+def session_allows(policy, action, resource):
+    """Intersect a role grant with the controller's unconditional session statements."""
+    allowed = False
+    for statement in policy["Statement"]:
+        assert "Condition" not in statement
+        for field, value in (("Action", action), ("Resource", resource)):
+            negative = "Not" + field
+            patterns = statement[negative] if negative in statement else statement[field]
+            if isinstance(patterns, str):
+                patterns = [patterns]
+            if any(fnmatchcase(value, p) for p in patterns) == (negative in statement):
+                break
+        else:
+            if statement["Effect"] == "Deny":
+                return False
+            allowed = True
+    return allowed
+
+
+@pytest.mark.parametrize("action", ["plan", "plan --destroy", "drift", "report"])
+def test_swapped_roles_limit_actual_execute_grants(host, monkeypatch, action):
+    roles = host.settings["roles"]
+    roles["preview"], roles["execute"] = roles["execute"], roles["preview"]
+    monkeypatch.setenv("PREVIEW_ROLE_ARN", roles["preview"])
+    monkeypatch.setenv("EXECUTE_ROLE_ARN", roles["execute"])
+    assume = host.assume
+    sessions = {}
+
+    def capture(**kwargs):
+        sessions[kwargs["Tags"][0]["Value"]] = kwargs
+        return assume(**kwargs)
+
+    host.assume = capture
+    host.run(f"pulumi {action} pipeline demo")
+    demo = yaml.load(Path("infra/demo-roles.yaml").read_text(), TemplateLoader)["Resources"]
+    shared = demo["Shared"]["Properties"]["PolicyDocument"]["Statement"]
+    execute = demo["Execute"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+    for prefix in ("messages", "settings"):
+        session = sessions[prefix]
+        assert session["RoleArn"] == roles["preview"] and len(session["Policy"]) <= 2048
+        policy = json.loads(session["Policy"])
+        bucket = "arn:aws:s3:::pulumistate"
+        backend = f"{bucket}/{prefix}/.pulumi"
+        for stmt in shared + execute:
+            condition = stmt.get("Condition", {}).get("StringEquals", {})
+            if condition.get("aws:PrincipalTag/PulumiPrefix", prefix) != prefix:
+                continue
+            resource = stmt["Resource"]
+            if isinstance(resource, dict):
+                resource = resource.get("Sub", f"arn:aws:kms:{REGION}:{ACCOUNT}:key/test")
+                resource = resource.replace("${AWS::AccountId}", ACCOUNT).replace(
+                    "${AWS::Region}", REGION
+                )
+                resource = resource.replace("${StateBucket}", "pulumistate")
+                resource = resource.replace("${!aws:PrincipalTag/PulumiPrefix}", prefix)
+                resource = resource.replace("*", "stacks/project/stack.json")
+            actions = stmt["Action"]
+            for api in [actions] if isinstance(actions, str) else actions:
+                assert session_allows(policy, api, resource) is (stmt in shared), api
+        for api in ("s3:PutObject", "s3:DeleteObject"):
+            assert session_allows(policy, api, backend + "/locks/organization/project/file.json")
+            assert not session_allows(policy, api, bucket + "/other/.pulumi/locks/file.json")
+            assert not session_allows(policy, api, "arn:aws:s3:::workload/file")
+        for api in ("ec2:RunInstances", "iam:PassRole", "sts:AssumeRole", "kms:ScheduleKeyDeletion"):
+            assert not session_allows(policy, api, "*")
+
+
+def test_custom_roles_and_prefix_keep_inspection_locks_and_authorized_update(host, monkeypatch):
+    for lane, name in [("preview", "read"), ("execute", "write")]:
+        role = f"arn:aws:iam::{ACCOUNT}:role/team/{name}"
+        host.settings["roles"][lane] = role
+        monkeypatch.setenv(lane.upper() + "_ROLE_ARN", role)
+    host.target["prefix"] = "custom"
+    assume = host.assume
+    sessions = []
+
+    def capture(**kwargs):
+        sessions.append(kwargs)
+        return assume(**kwargs)
+
+    host.assume = capture
+    host.run("pulumi plan " + FOLDER)
+    host.run("pulumi apply " + FOLDER)
+    host.run("pulumi apply confirm " + host.token())
+    read, write = sessions
+    policy = json.loads(read["Policy"])
+    assert session_allows(policy, "s3:PutObject", "arn:aws:s3:::pulumistate/custom/.pulumi/locks/test")
+    assert "Policy" not in write and host.mutations == [("pulumistate/custom", "apply")]
 
 
 def test_template_routes_workflow_failures_and_roles():

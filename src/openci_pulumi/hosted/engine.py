@@ -7,6 +7,14 @@ import subprocess
 
 from ..results import Failure, require
 
+FINALIZER_ERRORS = {
+    "codebuild_succeeded_without_result",
+    "codebuild_failed_without_result",
+    "codebuild_timed_out_without_result",
+    "codebuild_stopped_without_result",
+    "codebuild_terminal_result_missing",
+}
+
 
 class ResourceRefused(Failure):
     """The init job rejected package resources before dispatch."""
@@ -78,7 +86,8 @@ def validate_result(raw, trigger):
     require(status in ("succeeded", "failed") and isinstance(steps, list), invalid)
     if "error" in raw:
         error = raw["error"]
-        require(status == "failed" and isinstance(error, str) and 0 < len(error) <= 2000, invalid)
+        # The bounded done object can include a full CodeBuild terminal context.
+        require(status == "failed" and isinstance(error, str) and error, invalid)
         if not steps:
             return  # CodeBuild finalizer or failure before the first command.
     require(len(steps) == 1, invalid)

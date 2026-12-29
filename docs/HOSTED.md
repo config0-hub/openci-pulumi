@@ -136,6 +136,21 @@ python3 -m zipfile -e dist/source.zip build/setup
    `/openci-pulumi/settings`. Adapt the trust tag list, resource policies,
    review types and key policies for other projects. Verify effective grants
    including boundaries and resource policies before use.
+
+   For plan, destroy preview, drift and report the controller also supplies an
+   [inline STS session policy](../src/openci_pulumi/hosted/transport.py).
+   Even if both ARN mappings are reversed, it permits writes only to
+   `s3://<registered bucket>/<prefix>/.pulumi/locks/*`. It allows bucket
+   location and listing, backend reads under that prefix's `.pulumi/`,
+   caller identity, KMS decrypt and the SQS and SSM reads in the role template.
+   Role grants still determine which queues, parameters and keys are visible.
+   Custom role names, projects and prefixes need no controller mapping.
+   For other provider calls, review and extend the explicit read actions in
+   `inspection_policy` alongside the target policies and rebuild the controller.
+   A denied assumption or missing read grant has no unrestricted fallback.
+   Keep the separate preview role and check both mappings against role outputs.
+   The session policy covers the supplied credentials only. It cannot isolate
+   Python from other credentials available to the build.
 6. Make the example files and [pipeline](../.openci_pulumi/pipelines/demo.yaml)
    available on the trusted head. Configure a GitHub webhook on the repository
    using output `WebhookUrl`, the registered HMAC secret, JSON, TLS verification
@@ -267,11 +282,22 @@ dismissal by that reviewer revokes their approval.
 
 A published PR preview of the correct kind must still be latest for every
 required target, match the inputs and be less than an hour old. A superseding
-API preview cannot authorize a mutation. The intent comment identifies the
-source run, folder and head, with fenced JSON containing `intent_id`,
+API preview cannot authorize a mutation. The controller records
+`review_published=true` on a successful PR preview only after GitHub accepts
+the full summary. A skipped, failed or abbreviated review cannot authorize
+a change, even after restoring registration. Run a new preview after upgrading
+because older runs lack this evidence.
+
+The intent comment identifies the source run, folder, head, account, Region,
+project, stack and backend for the selected step. Review the native delete
+and replacement counts against that source. Counts can include stack and
+provider operations. Replacement phases can describe the same resource.
+**Apply can delete or replace resources even when destroy is disabled.**
+The destroy gates control the explicit destroy command. The fenced JSON contains `intent_id`,
 `confirm_token`, `expires_at`, `pipeline` and `step`. The eight-hex token is
 public to PR readers. A new signed command from an authorized operator must
-consume it once within 600 seconds. The controller conditionally records the
+consume it once within 600 seconds. An authorized operator can automate this
+step. Confirmation alone does not establish human review. The controller conditionally records the
 consumer, then waits at least 15 seconds for apply or 60 seconds for destroy
 with a one-second rounding allowance. Expiry after consumption is allowed.
 The workflow rechecks ownership, head, approval, source, gates and checkpoint
@@ -309,7 +335,10 @@ inspect the pinned `__main__.py` for syntax errors, unavailable imports and
 provider calls. Reproduce with the pinned dependencies in an isolated test
 stack. The PR and engine result omit the Python traceback. Check for partial
 changes after an update failure. A failed drift check leaves drift unknown
-for that folder.
+for that folder. Neither changed nor failed drift invalidates an earlier
+preview or unused token. Investigate the result, reconcile state and review
+a fresh preview before requesting another confirmation. A normal preview
+still compares the program with recorded state.
 
 This is a generic AWS resource inventory. The standalone SQS URL and Purpose
 checks still belong to the original trial.
@@ -396,6 +425,10 @@ external execution service is aws-execution-engine `2635b40` contract 5.2.
 4. The controller checks `s3://<done>/<execution_id>/done` every 60 seconds
    until the per-folder deadline including startup and polling margin. It
    validates age, size, trigger, single command, exit and one matching report.
+   Within the 1,000,000-byte marker limit, a CodeBuild fallback can include
+   long private build context. Only recognized failure labels reach the PR
+   and registry. A fallback cannot prove a mutation stopped. The controller
+   retains the owner and reports an uncertain result for reconciliation.
    Only Poll retries transient Lambda service, SDK or throttle errors, with
    the openci-tf backoff of 1, 2 and 4 seconds. Submit never retries. After
    an uncaught submission or exhausted polling error, the Map discards the

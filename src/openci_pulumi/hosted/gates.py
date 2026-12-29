@@ -151,6 +151,8 @@ def checked_plan(db, git, run, configs, targets):
         retained(source)
         and source["action"] == PREVIEW[action]
         and source["status"] == "succeeded"
+        and source.get("review_published") is True
+        and not source.get("notification_failed")
         and source["notification_target"] == run["notification_target"]
         and source["trigger_id"] == run["trigger_id"]
         and source["repo_name"] == run["repo_name"]
@@ -192,17 +194,36 @@ def checked_plan(db, git, run, configs, targets):
         )
         if name in names[:index]:
             require(row["state_digest"] == target["state_digest"], "Predecessor state changed")
+        if name == folder:
+            selected = row
         pins[name] = digest([row["pin"], row["state_digest"], row["changes"], row["review"]])
-    return dict(
+    checked = dict(
         source_run_id=source_id,
         folders=[folder],
         pins=pins,
         predecessors=run.get("predecessors", []),
         **checkpoint,
     )
+    return checked, selected
 
 
-def issue(db, git, run, checked, target):
+def intent_review(action, row):
+    target = (
+        f"AWS account `{row['account']}` · Region `{row['region']}` · "
+        f"stack `{row['project']}/{row['stack']}` · backend `{row['identity']}`"
+    )
+    changes = row["changes"]
+    ops = ["delete", "replace"] + sorted(op for op in changes if "replace" in op and op != "replace")
+    counts = ", ".join(f"{op} {changes.get(op, 0)}" for op in ops)
+    warning = ""
+    if action == "destroy":
+        warning = "**WARNING — DESTROY removes managed resources from this stack.**\n\n"
+    elif any(changes.get(op) for op in ops):
+        warning = "**WARNING — Apply can delete or replace resources.**\n\n"
+    return f"{warning}{target}\n\nNative preview totals including bookkeeping · {counts}."
+
+
+def issue(db, git, run, checked, target, selected):
     token = secrets.token_hex(4)
     intent = dict(
         pk="intent#" + token,
@@ -230,7 +251,8 @@ def issue(db, git, run, checked, target):
     git.comment(
         intent["pr_number"],
         f"openci-pulumi {intent['action']} `{checked['folders'][0]}` from plan `{checked['source_run_id']}`"
-        f" at `{intent['commit_hash']}`. {PREVIEW_LIMIT[intent['action']]} Confirm within ten minutes with "
+        f" at `{intent['commit_hash']}`.\n\n{intent_review(intent['action'], selected)}\n\n"
+        f"{PREVIEW_LIMIT[intent['action']]} Confirm within ten minutes with "
         f"`pulumi {intent['action']} confirm {token}`\n\n```json\n{json.dumps(block)}\n```",
     )
 

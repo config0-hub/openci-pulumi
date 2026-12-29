@@ -89,14 +89,14 @@ def check_mutation(db, git, run, intent, consume, configs=None):
     if configs is None:
         configs = {name: resolve(git, run, name) for name in run["selection"]}
     targets = {name: db.owned(run, cfg["identity"]) for name, cfg in configs.items()}
-    checked = gates.checked_plan(db, git, run, configs, targets)
+    checked, selected = gates.checked_plan(db, git, run, configs, targets)
     folder = checked["folders"][0]
     verify(git, run)
     if intent:
         gates.authorize(db, run, intent, checked, targets[folder], consume)
     else:
-        gates.issue(db, git, run, checked, targets[folder])
-    return folder, configs[folder], targets[folder]
+        gates.issue(db, git, run, checked, targets[folder], selected)
+    return folder, configs[folder], targets[folder], selected["state_digest"]
 
 
 def acknowledge(db, git, run):
@@ -139,7 +139,7 @@ def prepare(db, git, run):
             db.put(target)
     wait = 0
     if run["action"] in gates.GRACE:
-        folder, _, _ = check_mutation(db, git, run, intent, True, configs)
+        folder, _, _, _ = check_mutation(db, git, run, intent, True, configs)
         names = [folder] if intent else []
         if intent:
             wait = gates.GRACE[run["action"]] + 1
@@ -156,10 +156,8 @@ def submit(db, git, run, folder):
     expected_state = None
     if action in gates.GRACE:
         intent = gates.token_record(db, run)
-        expected, cfg, target = check_mutation(db, git, run, intent, False)
+        expected, cfg, target, expected_state = check_mutation(db, git, run, intent, False)
         require(expected == folder, "Wrong checkpoint")
-        source = db.get("run#" + intent["source_run_id"], folder_key(folder))
-        expected_state = source["state_digest"]
     else:
         verify(git, run)
         cfg = resolve(git, run, folder)
@@ -307,6 +305,12 @@ def summary(run, rows, *, compact=False):
                 text += " · " + ", ".join(f"{op} {n}" for op, n in row["changes"].items())
             for item in row["review"]:
                 text += f"\n- {item['op']} {item['count']} × `{item['type']}`"
+    if action == "drift" and (run.get("drift_detected") or run["status"] != "succeeded"):
+        if not any(item.get("reason") == "Head moved" for item in [run, *rows]):
+            text += (
+                "\n\nBefore confirming a change, investigate drift or failed checks, "
+                "reconcile state and review a fresh preview. Earlier tokens may still be valid."
+            )
     if run["status"] != "succeeded":
         if run.get("reason"):
             text += f"\n\n{run['reason']}."
@@ -362,9 +366,11 @@ def finish(db, git, run, failure=None):
             run["drift_detected"] = False
     if "confirm" in run and run["status"] == "succeeded" and run["checkpoint"]:
         run.update(run["checkpoint"])
+    preview = run["action"] in gates.PREVIEW.values()
     if (
         git
         and git.repo == run["repo_name"]
+        and git.settings["trigger_id"] == run["trigger_id"]
         and run["ingress_source"] == "github"
         and (not run.get("intent_id") or run["status"] != "succeeded")
     ):
@@ -374,14 +380,17 @@ def finish(db, git, run, failure=None):
             if len(text) >= COMMENT_LIMIT:
                 # Keep the uncertainty warning. A partial review cannot authorize a change.
                 run["notification_failed"] = True
-                if run["status"] == "succeeded" and run["action"] in gates.PREVIEW.values():
+                if run["status"] == "succeeded" and preview:
                     run["status"] = "failed"
                 text = summary(run, rows, compact=True)
             git.comment(run["notification_target"]["pr_number"], text)
+            if preview and run["status"] == "succeeded":
+                run["review_published"] = True
         except (Failure, HTTPException, OSError, ValueError, RuntimeError, BotoCoreError, ClientError):
             run["notification_failed"] = True
-            if run["action"] in ("plan", "plan_destroy"):
-                run["status"] = "failed"
+    if preview and run["ingress_source"] == "github" and run["status"] == "succeeded":
+        if not run.get("review_published"):
+            run.update(status="failed", notification_failed=True)
     db.put(run)
     return release(db, run)
 
