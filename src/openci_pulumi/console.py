@@ -13,9 +13,18 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .hosted import evidence
+from .hosted.engine import FINALIZER_ERRORS
 from .hosted.github import folders, path
 from .hosted.registry import STATUS_RANK, folder_key
 from .results import Failure
+
+ENGINE_FAILURES = FINALIZER_ERRORS | {"Engine job failed"}
+REVIEW_FAILURES = evidence.ERRORS | ENGINE_FAILURES | {
+    "Bootstrap failed",
+    "Submission rejected",
+    "Engine refused package resources before dispatch",
+    *(f"Uncertain mutation result ({label})" for label in ENGINE_FAILURES),
+}
 
 WEB = files("openci_pulumi") / "web"
 ASSETS = {
@@ -62,7 +71,14 @@ def folder_view(run, name, row):
         return result
     if row.get("status") in STATUS_RANK:
         result["status"] = row["status"]
-    if row.get("reason") in evidence.ERRORS | {"Engine job failed"}:
+    # Mirror workflow.release, including its fallback for older folder records.
+    if (
+        run["status"] == "infrastructure_error"
+        and row.get("status") not in ("succeeded", "failed")
+        and row.get("dispatch_possible", bool(row.get("execution_id")))
+    ):
+        result["uncertain"] = True
+    if row.get("reason") in REVIEW_FAILURES:
         result["reason"] = row["reason"]
     for key, pattern in {
         "account": r"[0-9]{12}",

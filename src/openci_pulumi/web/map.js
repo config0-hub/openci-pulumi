@@ -21,7 +21,7 @@ function repository(repo,runs,i){
   // Historical evidence stays separate from the current state of a target.
   const tally=new Map()
   for(const r of runs){
-    const label=r.failed?'Failed':warningLabel(r)||r.finding||r.execution
+    const label=r.uncertain?'Uncertain':r.failed?'Failed':warningLabel(r)||r.finding||r.execution
     const color=r.failed?'bad':warningLabel(r)?'warn':historicalCheck(r)&&r.finding==='Clean'?'neutral':direction[label]
     const key=historicalCheck(r)?'Historical · '+label:label
     if(!tally.has(key))tally.set(key,{color,count:0})
@@ -44,7 +44,7 @@ function leaf(r){
       <div class="run">
         <div class="identity"><span class="leaf-name">${rowIcon(r)}${runLink(r,esc(r.target))}</span>${status(r.execution)}</div>
         <div class="meta">
-          <strong>${r.verb}</strong><span>${sourceLink(r)}</span>
+          <strong>${r.verb}</strong>${r.stack?`<span>Stack ${esc(r.stack)}</span>`:''}<span>${sourceLink(r)}</span>
           <span class="mono" title="${r.sha}">${ico('git-commit-horizontal',14)}${r.sha.slice(0,7)}</span>
           <time title="${runDate(r)}">${ago(r.time)}</time>
         </div>

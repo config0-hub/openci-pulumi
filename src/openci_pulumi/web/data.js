@@ -9,26 +9,31 @@ const ago=t=>{
 const verbs={plan:'Plan',plan_destroy:'Destroy plan',apply:'Apply',destroy:'Destroy',drift:'Drift',report:'Report'}
 const execution=s=>s==='succeeded'?'Completed':['failed','infrastructure_error'].includes(s)?'Failed':'In progress'
 
+const folderKey=(id,f)=>id+'.'+encodeURIComponent(f.name)
+
 // One row per run in Runs. Target history includes individual siblings from
 // multi-folder runs, independent of sorting, quick filters and pagination.
 function describe(run,folders,key){
   const drift=run.action==='drift', plan=['plan','plan_destroy'].includes(run.action)
-  const failed=execution(run.status)==='Failed', running=execution(run.status)==='In progress'
   const single=folders.length===1?folders[0]:null
+  const batch=folders===run.folders
+  const outcome=drift&&!batch?single.status:run.status
+  const state=outcome?execution(outcome):'Unknown'
+  const failed=state==='Failed', running=state==='In progress'
   const target=single?.name||run.pipeline||(folders.length?folders.length+' folders':verbs[run.action])
   const complete=folders.length>0&&folders.every(f=>f.outcome)
   // A positive sibling makes a batch drifted. Its other checks still have
   // their own evidence. An absent aggregate cannot certify a clean batch.
-  const batch=folders===run.folders
   const finding=!drift?'':folders.some(f=>f.drift===true)?'Drifted':
-    run.status==='succeeded'&&(!batch||run.drift===false)&&complete&&folders.every(f=>f.drift===false)?'Clean':'Unknown'
+    outcome==='succeeded'&&(!batch||run.drift===false)&&complete&&folders.every(f=>f.drift===false)?'Clean':'Unknown'
   const changes={}
   for(const f of folders)for(const [op,n] of Object.entries(f.changes||{}))changes[op]=(changes[op]||0)+n
   const risk=plan&&Object.keys(changes).some(op=>changes[op]&&/delete|replace/.test(op))
   const expired=plan&&run.pr&&run.review_published&&snapshot>=run.created*1000+3600000
   const attention=failed||risk||expired||run.notification_failed||(drift&&finding!=='Clean')||(!running&&!complete&&!run.intent)
   return {...run,key,folders,target,drift,plan,failed,running,finding,changes,risk,expired,attention,complete,
-    verb:verbs[run.action]+(run.intent?' request':''),execution:execution(run.status),
+    verb:verbs[run.action]+(run.intent?' request':''),execution:state,
+    uncertain:folders.some(f=>f.uncertain),stack:single?.stack,
     time:run.created*1000,region:folders.find(f=>f.region)?.region,
     identity:single?JSON.stringify([run.repo,single.name]):null}
 }
@@ -39,8 +44,8 @@ function populate(data){
   rows=data.runs.map(run=>{
     const row=describe(run,run.folders,run.id)
     records.set(row.key,row)
-    run.folders.forEach((f,i)=>{
-      const child=run.folders.length===1?row:describe(run,[f],run.id+'.'+i)
+    run.folders.forEach(f=>{
+      const child=run.folders.length===1?row:describe(run,[f],folderKey(run.id,f))
       records.set(child.key,child)
       if(!historyByTarget.has(child.identity))historyByTarget.set(child.identity,[])
       historyByTarget.get(child.identity).push(child)
@@ -55,5 +60,5 @@ const latestDrift=r=>targetRuns(r).find(t=>t.drift)
 function historicalCheck(r){
   if(!r.drift)return false
   if(r.identity)return r!==latestDrift(r)
-  return r.folders.some((_,i)=>historicalCheck(records.get(r.id+'.'+i)))
+  return r.folders.some(f=>historicalCheck(records.get(folderKey(r.id,f))))
 }

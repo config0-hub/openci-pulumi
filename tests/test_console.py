@@ -8,9 +8,12 @@ from pathlib import Path
 
 import pytest
 import requests
+from botocore.exceptions import ClientError
 
 from openci_pulumi.console import snapshot
+from openci_pulumi.hosted.engine import FINALIZER_ERRORS
 from openci_pulumi.hosted.registry import folder_key
+from openci_pulumi.results import MARKER
 from tests.hosted_harness import FOLDER, OTHER, IDENTITY, REGION
 
 
@@ -195,3 +198,114 @@ def test_browser(console, host):
     )
     host.db.put(host.row)
     subprocess.run(["node", "tests/console.cjs", console], check=True, timeout=90)
+
+
+def submit_change(host, action):
+    plan = "plan --destroy" if action == "destroy" else "plan"
+    host.run(f"pulumi {plan} {FOLDER}")
+    host.now += 1
+    host.run(f"pulumi {action} {FOLDER}")
+    host.now += 1
+    host.run_id = host.accept(host.hook(f"pulumi {action} confirm {host.token()}"))["run_id"]
+    host.now += host.step("prepare")["wait"]
+
+
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+@pytest.mark.parametrize("end", ["abort", "refused", "failed", "finalizer"])
+def test_dispatch_outcome(host, action, end, monkeypatch):
+    submit_change(host, action)
+
+    def folder():
+        run = next(r for r in snapshot(host.db.table, "demo")["runs"] if r["id"] == host.run_id)
+        return run["folders"][0]
+
+    if end == "refused":
+
+        def denied(**kwargs):
+            raise ClientError(
+                {
+                    "Error": {"Code": "AccessDeniedException", "Message": "private"},
+                    "ResponseMetadata": {"HTTPStatusCode": 403, "RetryAttempts": 0},
+                },
+                "StartExecution",
+            )
+
+        monkeypatch.setattr(host, "start", denied)
+        assert not host.step("submit", folder=FOLDER)["pending"]
+        host.step("finish")
+        assert folder()["reason"] == "Submission rejected"
+    else:
+        assert host.step("submit", folder=FOLDER)["pending"]
+        assert not folder().get("uncertain")
+        if end == "abort":
+            host.step("abort")
+        else:
+            if end == "failed":
+                host.fail.add(IDENTITY)
+                host.engine(host.requests[-1])
+            else:
+                missing_result(host, "codebuild_stopped_without_result")
+            assert not host.step("poll", folder=FOLDER)["pending"]
+            host.step("finish")
+    unsettled = end in ("abort", "finalizer")
+    assert ("owner" in host.db.get("stack#" + IDENTITY)) == unsettled
+    assert folder().get("uncertain", False) is unsettled
+    if end == "finalizer":
+        assert folder()["reason"] == "Uncertain mutation result (codebuild_stopped_without_result)"
+
+
+def missing_result(host, label):
+    trigger = host.requests[-1]["trigger_id"]
+    raw = dict(trigger_id=trigger, status="failed", steps=[], error=label + ": private context")
+    host.s3.put_object(Bucket="results", Key=trigger + "/done", Body=json.dumps(raw).encode())
+
+
+@pytest.mark.parametrize("label", sorted(FINALIZER_ERRORS))
+def test_finalizer_label(host, label):
+    host.run_id = host.accept(host.hook("pulumi plan " + FOLDER))["run_id"]
+    host.step("prepare")
+    host.step("submit", folder=FOLDER)
+    missing_result(host, label)
+    host.step("poll", folder=FOLDER)
+    host.step("finish")
+    data = snapshot(host.db.table, "demo")
+    assert data["runs"][0]["folders"][0]["reason"] == label
+    assert "private context" not in json.dumps(data)
+
+
+@pytest.mark.skipif(not os.getenv("PLAYWRIGHT_PATH"), reason="Optional Chrome interaction checks")
+def test_browser_transitions(console, host, monkeypatch):
+    host.now = -600
+    host.run("pulumi drift " + FOLDER)
+    host.now += 10
+    host.target["stack"] = "inbox-v2"
+    execute = host.execute
+
+    def mixed(*args):
+        code, output = execute(*args)
+        result = json.loads(output.removeprefix(MARKER))
+        if result["folder"] == OTHER:
+            return 1, "Bootstrap failed"
+        result.update(changes={"same": 1}, outcome="clean")
+        return code, MARKER + json.dumps(result)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(host, "execute", mixed)
+        host.run("pulumi drift pipeline demo", "failed")
+    host.now += 10
+    host.run_id = host.accept(host.hook(f"pulumi plan --destroy {FOLDER},{OTHER}"))["run_id"]
+    accepted = get(console).json()
+    assert [f["name"] for f in accepted["runs"][0]["folders"]] == [FOLDER, OTHER]
+    assert host.step("prepare")["folders"] == [OTHER, FOLDER]
+    host.step("abort")
+    host.now += 10
+    submit_change(host, "apply")
+    assert host.step("submit", folder=FOLDER)["pending"]
+    host.step("abort")
+    subprocess.run(
+        ["node", "tests/console.cjs", console, "transitions"],
+        input=json.dumps(accepted),
+        text=True,
+        check=True,
+        timeout=90,
+    )

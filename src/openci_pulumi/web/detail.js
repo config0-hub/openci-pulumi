@@ -6,7 +6,7 @@ function newerLinks(r){
   const newer=new Set(history.slice(0,history.indexOf(r)))
   return [...new Set([latestDrift(r),history[0]])].filter(t=>newer.has(t)).map(t=>
     `<div class="newer"><a class="newer-link" href="${url(t.key)}">
-      <strong>Latest ${t.drift?'drift check':'run · '+t.verb}</strong>
+      <strong>Latest ${t.drift?'drift check':'run · '+t.verb}${stackLabel(t)}</strong>
       <span class="newer-pr">${sourceLabel(t)}</span>
       <span class="outcomes">${pair(t)}</span><time>${runDate(t)}</time>
       <span class="jump">View ${t.drift?'check':'run'} ${ico('arrow-right',15)}</span>
@@ -15,8 +15,9 @@ function newerLinks(r){
 function detail(r){
   const historical=historicalCheck(r)
   const account=r.folders.find(f=>f.account)?.account
-  const summary=[r.repo+' '+sourceLabel(r),r.verb+' · '+r.target+' · '+runDate(r),
-    historical?'Historical check':'',r.finding,r.status,r.sha,r.id].filter(Boolean).join('\n')
+  const guidance='Do not resubmit or clear locks. Ask an operator to check the owning run and engine job and reconcile the outcome before continuing.'
+  const summary=[r.repo+' '+sourceLabel(r),r.verb+' · '+r.target+stackLabel(r)+' · '+runDate(r),
+    historical?'Historical check':'',r.finding,r.drift&&r.key!==r.id?'Folder: '+r.execution:'','Run: '+r.status,r.uncertain?guidance:'',r.sha,r.id].filter(Boolean).join('\n')
   $('#content').innerHTML=`<article class="frame detail">
    <div class="crumb"><a class="link" href="${url()}" id="back">${ico('arrow-left',16)}Back to ${isDrift()?'Drift':'Runs'}</a>
     <span class="runid">Run ID <code title="${r.id}">${r.id.slice(0,8)}…${r.id.slice(-6)}</code>${copy(r.id,'run ID')}</span></div>
@@ -25,12 +26,14 @@ function detail(r){
     <div class="verdict${historical?' past-result':''}">${historical?'<span class="selection-age">Historical check</span>':''}${pair(r)}</div>
     <div class="runwhen">${ico('clock-3')}${runDate(r)}</div>
    </div>
+   ${r.uncertain?`<div class="banner warn">${ico('triangle-alert',20)}<div><h2>Job outcome uncertain</h2><p>${guidance}</p></div></div>`:''}
    ${newerLinks(r)}
    <dl class="facts panel">
     ${fact('Repository',ico('github')+esc(r.repo))}
     ${fact('Source',sourceLink(r)+' '+esc(r.actor||''))}
     ${fact('Commit',`<code title="${r.sha}">${r.sha.slice(0,8)}</code>${copy(r.sha,'commit SHA')}`)}
     ${account?fact('AWS account',esc(account)):''}
+    ${r.stack?fact('Stack',esc(r.stack)):''}
     ${r.region?fact('Region',esc(r.region)):''}
    </dl>
    <div class="detailgrid">
@@ -41,7 +44,7 @@ function detail(r){
     </div><div id="pane"></div></section>
     <aside><section class="panel timeline"><div class="sectionhead"><h2>Timeline</h2><span>UTC</span></div>
       <ol><li class="ok">${ico('check')}<div>Accepted</div><time>${clock(r.time)}</time></li>
-      <li class="${direction[r.execution]}">${ico('clock-3')}<div>Last update<code>${esc(r.status)}</code></div><time>${clock(r.updated*1000)}</time></li></ol></section>
+      <li class="${direction[execution(r.status)]}">${ico('clock-3')}<div>Run status<code>${esc(r.status)}</code></div><time>${clock(r.updated*1000)}</time></li></ol></section>
       <section class="panel next"><h2>Review on GitHub</h2>
       <p>${r.drift?'Refresh previews never repair drift. Investigate unknown or changed results before requesting a change.':'Apply runs Python again without a saved plan. Actual changes can differ.'}</p>
       <p>Review the pinned commit. Approvals and separate confirmations stay on the pull request.</p>
@@ -65,20 +68,22 @@ function targetHistory(r){
   const history=targetRuns(r),check=latestDrift(r)
   return `<div class="history"><h2>${esc(r.target)}</h2>${history.map(t=>{
     const latest=t===check?'Latest drift check':t===history[0]?'Latest run':''
+    const label=[latest,t.stack?'Stack '+esc(t.stack):''].filter(Boolean).join(' · ')
     const content=`<span class="hist-type">${rowIcon(t)}${t.verb}<code>${t.id.slice(0,8)}</code></span>
       <span class="hist-flags${historicalCheck(t)?' past-result':''}">${pair(t)}</span>
       <span class="hist-pr">${sourceLabel(t)}</span><time title="${runDate(t)}">${ago(t.time)}</time>
-      ${latest?`<small class="hist-latest">${latest}</small>`:''}`
+      ${label?`<small class="hist-latest">${label}</small>`:''}`
     return t===r?`<div class="hist-row" aria-current="true">${content}<b>Viewing</b></div>`:`<a class="hist-row" href="${url(t.key)}">${content}${ico('chevron-right')}</a>`
   }).join('')}</div>`
 }
 function evidence(r){
-  const message=r.notification_failed?'GitHub notification failed':r.failed?esc(r.status):
+  const message=r.drift&&r.key!==r.id&&records.get(r.id).failed?`<a class="link" href="${url(r.id)}">Overall run failed</a>`:
+    r.notification_failed?'GitHub notification failed':r.failed?esc(r.status):
     r.running?'In progress':r.intent?'Request recorded. No mutation was run.':
     r.expired?'Preview expired':r.risk?'Review deletions and replacements':!r.complete?'Incomplete evidence':''
   const banner=message?`<div class="banner ${r.failed?'bad':r.risk||r.expired?'warn':'neutral'}">${ico(r.risk?'triangle-alert':'info',20)}<h2>${message}</h2></div>`:''
-  return `<div class="evidence">${banner}${r.folders.map((f,i)=>{
-    const child=r.folders.length===1?r:records.get(r.id+'.'+i)
+  return `<div class="evidence">${banner}${r.folders.map(f=>{
+    const child=r.folders.length===1?r:records.get(folderKey(r.id,f))
     const totals=Object.entries(f.changes||{}).map(([op,n])=>`<span>${esc(op)} <b class="op">${n}</b></span>`).join('')
     const review=(f.review||[]).map(item=>`<div><span class="opname ${item.op==='create'?'o0':/delete|replace/.test(item.op)?'o2':'o1'}">${esc(item.op)}</span><code>${esc(item.type)}</code><span>× ${item.count}</span></div>`).join('')
     return `<div class="summary"><h2>${child===r?esc(f.name):`<a class="link" href="${url(child.key)}">${esc(f.name)} ${ico('arrow-right')}</a>`}</h2><div>${totals}</div></div>

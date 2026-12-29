@@ -5,7 +5,8 @@ const logo='<span class="native pulumi">'+ico('pulumi',30)+'</span><span class="
 const brand='<div class="brand">'+$('#bird').innerHTML+'OpenCI</div>'
 const rowIcon=r=>`<span class="type-icon ${r.drift?'dr':'pl'}">${ico(r.drift?'radar':'file-diff',19)}</span>`
 const direction={Completed:'done',Failed:'bad','In progress':'busy',Unknown:'neutral',Clean:'ok',Drifted:'warn'}
-const warningLabel=r=>r.risk?(r.changes.delete?r.changes.delete+' delete'+(r.changes.delete>1?'s':''):'Replacement'):r.expired?'Expired':''
+const stackLabel=r=>r.stack?' · Stack '+esc(r.stack):''
+const warningLabel=r=>r.uncertain?'Uncertain':r.risk?(r.changes.delete?r.changes.delete+' delete'+(r.changes.delete>1?'s':''):'Replacement'):r.expired?'Expired':''
 const runDate=r=>formatDay(r.time)+', '+clock(r.time).slice(0,5)+' UTC'
 const findingLabel=r=>r.finding||warningLabel(r)
 function finding(r){
@@ -186,6 +187,7 @@ function results(){
 function result(r){
   if(historicalCheck(r))return `<span class="past-result">${status(r.finding)}<small>Historical</small></span>`
   if(r.drift)return status(r.finding)
+  if(r.uncertain)return '<span class="warn">Do not resubmit</span>'
   if(r.failed)return '<span class="bad">Failed</span>'
   if(r.running)return '<span class="muted">'+(r.status==='accepted'?'Accepted':'Running…')+'</span>'
   if(r.intent)return '<span>Intent issued</span>'
@@ -203,17 +205,17 @@ function result(r){
 }
 function historyStrip(r){
   return `<div class="strip" role="group" aria-label="Checks, oldest to newest">${targetRuns(r).filter(t=>t.drift).slice(0,4).reverse().map(t=>{
-    const label=`${t===r?'Latest drift check':'Historical check'} · ${runDate(t)} · ${t.finding} · ${t.execution}`
+    const label=`${t===r?'Latest drift check':'Historical check'} · ${runDate(t)} · ${t.finding} · ${t.execution}${stackLabel(t)}`
     return `<a href="${url(t.key)}" data-check="${t.key}" ${t===r?'aria-current="true"':''} class="${direction[t.finding]}" title="${label}" aria-label="${label}">${ico(t.finding==='Clean'?'check':t.finding==='Drifted'?'triangle-alert':'circle-question-mark',14)}</a>`
   }).join('')}</div>`
 }
 function runLink(r,label){
-  return `<a class="open" href="${url(r.key)}" data-id="${r.key}" aria-label="${historicalCheck(r)?'Historical check':r.verb} · ${esc(r.target)} · ${findingLabel(r)?findingLabel(r)+" · ":""}${r.execution} · ${sourceLabel(r)}">${label}</a>`
+  return `<a class="open" href="${url(r.key)}" data-id="${r.key}" aria-label="${historicalCheck(r)?'Historical check':r.verb} · ${esc(r.target)}${stackLabel(r)} · ${findingLabel(r)?findingLabel(r)+" · ":""}${r.execution} · ${sourceLabel(r)}">${label}</a>`
 }
 function row(r){
   const drift=isDrift()
   const anchor=label=>runLink(r,label)
-  const target=`<td class="target"><strong>${drift?anchor(esc(r.target)):esc(r.target)}</strong><small>${esc(r.repo)}</small></td>`
+  const target=`<td class="target"><strong>${drift?anchor(esc(r.target)):esc(r.target)}</strong><small>${esc(r.repo)}${stackLabel(r)}</small></td>`
   const run=`<td class="run"><div>${rowIcon(r)}<div>${anchor(r.verb)}<small class="mono">${r.id.slice(0,8)}</small></div></div></td>`
   const exec=`<td class="exec">${status(r.execution)}</td>`
   return `<tr data-key="${r.key}">
