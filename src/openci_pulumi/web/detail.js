@@ -15,9 +15,12 @@ function newerLinks(r){
 function detail(r){
   const historical=historicalCheck(r)
   const account=r.folders.find(f=>f.account)?.account
-  const warning=r.reason==='Target busy'?'Target busy':r.uncertain?'Job outcome uncertain':''
-  const guidance=r.reason==='Target busy'?
-    'Check the owning run and engine job with an operator. Do not resubmit or clear locks while the outcome is uncertain.':
+  const busy=busyLabel(r)
+  const warning=busy||(r.uncertain?'Job outcome uncertain':'')
+  const pipeline=r.pipeline?'Pipeline '+r.pipeline+(r.step?', step '+r.step:'')+'. ':''
+  const selection=r.selection?pipeline+'Selected folders: '+r.selection.join(', ')+'. The run does not identify the busy target. ':''
+  const guidance=busy?
+    selection+'Check the owning run and engine job with an operator. Do not resubmit or clear locks while the outcome is uncertain.':
     'Do not resubmit or clear locks. Ask an operator to check the owning run and engine job and reconcile the outcome before continuing.'
   const summary=[r.repo+' '+sourceLabel(r),r.verb+' · '+r.target+stackLabel(r)+' · '+runDate(r),
     historical?'Historical check':'',r.finding,r.key!==r.id?'Folder: '+r.execution:'','Run: '+r.status,warning,warning?guidance:'',r.sha,r.id].filter(Boolean).join('\n')
@@ -29,7 +32,7 @@ function detail(r){
     <div class="verdict${historical?' past-result':''}">${historical?'<span class="selection-age">Historical check</span>':''}${pair(r)}</div>
     <div class="runwhen">${ico('clock-3')}${runDate(r)}</div>
    </div>
-   ${warning?`<div class="banner warn">${ico('triangle-alert',20)}<div><h2>${warning}</h2><p>${guidance}</p></div></div>`:''}
+   ${warning?`<div class="banner warn">${ico('triangle-alert',20)}<div><h2>${warning}</h2><p>${esc(guidance)}</p></div></div>`:''}
    ${newerLinks(r)}
    <dl class="facts panel">
     ${fact('Repository',ico('github')+esc(r.repo))}

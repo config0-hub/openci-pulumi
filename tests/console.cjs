@@ -24,6 +24,31 @@ async function check(browser,mobile){
   }
   const loc=s=>page.locator(s)
   const click=s=>loc(s).first().click()
+  if(process.argv[3]==='recovery'){
+    const [apply,pipeline,busy,abort,failed]=process.argv.slice(4)
+    await page.goto(base)
+    for(const layout of ['map','list']){
+      await click('[data-layout='+layout+']')
+      const result=id=>loc('[data-key="'+id+'"] .out')
+      await shot('recovery-'+layout)
+      assert.equal(await result(apply).innerText(),'Pipeline target busy')
+      assert.match(await result(pipeline).innerText(),/Unknown\s+Historical\s+Pipeline target busy/)
+      assert.match(await result(busy).innerText(),/Unknown\s+Target busy/)
+      assert.match(await result(abort).innerText(),/Unknown\s+Do not resubmit/)
+      assert.match(await result(failed).innerText(),/^Unknown\s+Historical$/)
+    }
+    await click('[data-key="'+apply+'"] .open')
+    for(const text of [await loc('.detail').innerText(),await loc('.next button').getAttribute('data-copy')]){
+      assert.match(text,/Pipeline target busy[\s\S]*Pipeline demo, step 1[\s\S]*examples\/messages, examples\/settings[\s\S]*Do not resubmit/)
+    }
+    await shot('recovery-step')
+    await click('#back')
+    await click('[data-key="'+abort+'"] .open')
+    assert.match(await loc('.next button').getAttribute('data-copy'),/Unknown[\s\S]*Job outcome uncertain[\s\S]*Do not resubmit/)
+    assert.deepEqual(errors,[])
+    await page.close()
+    return
+  }
   if(process.argv[3]==='failures'){
     const [busy,...partial]=process.argv.slice(4)
     await page.goto(base+'#/pulumi/runs/'+busy)

@@ -334,3 +334,51 @@ def test_browser_partial_and_busy(console, host):
         check=True,
         timeout=90,
     )
+
+
+def busy_checkpoint(host, action, locked):
+    plan = "plan --destroy" if action == "destroy" else "plan"
+    host.run(f"pulumi {plan} pipeline demo")
+    host.now += 1
+    host.run(f"pulumi {action} pipeline demo step 1")
+    token = host.token()
+    host.now += 1
+    host.run_id = owner = host.accept(host.hook("pulumi report " + locked))["run_id"]
+    host.step("prepare")
+    assert host.step("submit", folder=locked)["pending"]
+    host.now += 1
+    run = host.run(f"pulumi {action} confirm {token}", "failed")
+    assert run["reason"] == "Target busy"
+    for name, identity in run["identities"].items():
+        assert host.db.get("stack#" + identity).get("owner") == (owner if name == locked else None)
+    return run["run_id"]
+
+
+@pytest.mark.parametrize("action,requested,locked", [("apply", FOLDER, OTHER), ("destroy", OTHER, FOLDER)])
+def test_busy_checkpoint(console, host, action, requested, locked):
+    run_id = busy_checkpoint(host, action, locked)
+    run = get(console).json()["runs"][0]
+    assert run["id"] == run_id and run["pipeline"] == "demo" and run["step"] == 1
+    assert run["folders"] == [{"name": requested}]
+    assert run["selection"] == [requested, locked]
+
+
+@pytest.mark.skipif(not os.getenv("PLAYWRIGHT_PATH"), reason="Optional Chrome interaction checks")
+def test_browser_recovery(console, host):
+    host.now = -300
+    host.fail.add(IDENTITY)
+    failed = host.run("pulumi drift " + FOLDER, "failed")
+    host.fail.clear()
+    host.now += 1
+    apply = busy_checkpoint(host, "apply", OTHER)
+    host.now += 1
+    pipeline = host.run("pulumi drift pipeline demo", "failed")
+    host.now += 1
+    busy = host.run("pulumi drift " + OTHER, "failed")
+    host.now += 1
+    host.run_id = host.accept(host.hook("pulumi drift " + FOLDER))["run_id"]
+    host.step("prepare")
+    assert host.step("submit", folder=FOLDER)["pending"]
+    host.step("abort")
+    ids = [apply, pipeline["run_id"], busy["run_id"], host.run_id, failed["run_id"]]
+    subprocess.run(["node", "tests/console.cjs", console, "recovery", *ids], check=True, timeout=90)

@@ -184,11 +184,18 @@ function results(){
   $('#count').textContent=(count>limit?`${start+1}–${start+page.length} of `:'')+count+' '+unit+(count===1?'':'s')
   for(const k of ['group','sort','goto','page'])if(focus?.[k])document.querySelector(`[data-${k}="${focus[k]}"]:not(:disabled)`)?.focus({preventScroll:true})
 }
+function busyLabel(r){
+  if(r.reason!=='Target busy')return ''
+  return r.selection?(r.pipeline?'Pipeline target busy':'Selected target busy'):'Target busy'
+}
 function result(r){
-  if(historicalCheck(r))return `<span class="past-result">${status(r.finding)}<small>Historical</small></span>`
-  if(r.drift)return status(r.finding)
-  if(r.uncertain)return '<span class="warn">Do not resubmit</span>'
-  if(r.reason==='Target busy')return '<span class="warn">Target busy</span>'
+  const recovery=r.uncertain?'Do not resubmit':busyLabel(r)
+  const notice=recovery?`<div class="warn">${recovery}</div>`:''
+  if(r.drift){
+    const check=historicalCheck(r)?`<span class="past-result">${status(r.finding)}<small>Historical</small></span>`:status(r.finding)
+    return notice?`<div>${check}${notice}</div>`:check
+  }
+  if(notice)return notice
   if(r.failed)return '<span class="bad">Failed</span>'
   if(r.running)return '<span class="muted">'+(r.status==='accepted'?'Accepted':'Running…')+'</span>'
   if(r.intent)return '<span>Intent issued</span>'

@@ -151,6 +151,9 @@ def run_view(table, run, now):
     )
     if run.get("reason") == "Target busy":
         result["reason"] = "Target busy"
+        # Prepare locks the whole selection before narrowing jobs to one checkpoint.
+        if len(run.get("selection", [])) > 1:
+            result["selection"] = folders(run["selection"])
     if action == "drift" and type(run.get("drift_detected")) is bool:
         result["drift"] = run["drift_detected"]
     if pipeline:
