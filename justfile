@@ -16,3 +16,7 @@ uninstall:
 # Confirm the selected stack is absent.
 verify-clean:
     @python3 scripts/controller.py verify-clean
+
+# Browse the hosted registry without changing it.
+console:
+    @openci-pulumi console

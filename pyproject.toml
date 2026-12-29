@@ -14,11 +14,11 @@ dependencies = ["boto3>=1.42,<2", "PyYAML>=6,<7"]
 openci-pulumi = "openci_pulumi.cli:main"
 
 [tool.setuptools]
-packages = ["openci_pulumi", "openci_pulumi.sqs", "openci_pulumi.hosted"]
+packages = ["openci_pulumi", "openci_pulumi.sqs", "openci_pulumi.hosted", "openci_pulumi.web"]
 package-dir = {"" = "src"}
 
 [tool.setuptools.package-data]
-openci_pulumi = ["sqs/Pulumi.yaml", "sqs/__main__.py", "requirements.txt", "run.sh", "hosted/job.sh"]
+openci_pulumi = ["sqs/Pulumi.yaml", "sqs/__main__.py", "requirements.txt", "run.sh", "hosted/job.sh", "web/*"]
 
 [tool.pytest.ini_options]
 markers = ["integration: installed source archive with real Pulumi and simulated AWS"]

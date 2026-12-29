@@ -22,6 +22,54 @@ does not select a read-only target session per operation. Resolve that permissio
 gap before running the example in Config0. The hosted controller assumes its own
 separate roles. Config0 GitOps routing still requires platform work.
 
+## Read the hosted registry locally
+
+Install once from the checkout with Python 3.13. Use an authorized AWS SDK
+profile or environment credentials. Replace the three values with the hosted
+controller's Region, RegistryTable output and registered trigger_id.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install .
+export AWS_REGION=us-east-1
+export OPENCI_REGISTRY_TABLE=replace-with-registry-table
+export OPENCI_TRIGGER_ID=replace-with-trigger
+just console
+```
+
+The installed command `openci-pulumi console` also works outside the checkout.
+Open **http://127.0.0.1:8765/** on the same computer. Use
+`openci-pulumi console --port 8766` to change the port. Stop with Ctrl+C.
+The SDK uses AWS_REGION when set and otherwise its usual Region configuration.
+No frontend build, registration secret, GitHub token or Pulumi installation is needed.
+
+Use a trusted workstation. Local processes can read the console. Do not expose
+or forward the port. Grant DynamoDB Query on the table's `repo_created` index
+and GetItem on the table to a trusted operator. The table also holds sensitive
+records. Only the local Python server uses AWS credentials. Each load or
+**Refresh** queries every index page for the configured trigger and reads the
+retained run and folder rows consistently. Large histories take more time and
+read capacity. Newly accepted runs can take time to appear in the index.
+
+For a quick check, search for a known run ID, compare Map and List, then open
+the target and compare the commit, native counts and PR link with GitHub.
+Drift shows the latest check for each repository folder. Select an older tile
+to compare evidence or open Target history. Missing or failed checks cannot
+prove clean drift. Only GitHub handles approvals and confirmations.
+
+Standalone runs and downloaded Config0 results have no local run journal.
+The [offline design preview](docs/console-preview/README.md) uses simulated
+records and never connects to the registry. To test the installed console
+without AWS, run `make check` as below. To include desktop and phone checks
+with Node, Chrome at `/usr/bin/google-chrome` and Playwright already installed,
+run the following after `make check`.
+
+```bash
+PLAYWRIGHT_PATH=/absolute/path/to/node_modules/playwright \
+OPENCI_CAPTURES="$PWD/.local/console" python -m pytest -q tests/test_console.py
+```
+
 ## Build and test without cloud credentials
 
 Use Linux x86_64 and Python 3.13 with venv and pip, matching the engine image.

@@ -1,0 +1,197 @@
+"""Installed console over loopback, backed by the real hosted writer and Moto."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import requests
+
+from openci_pulumi.console import snapshot
+from openci_pulumi.hosted.registry import folder_key
+from tests.hosted_harness import FOLDER, OTHER, IDENTITY, REGION
+
+
+@pytest.fixture
+def console(host, aws, tmp_path, request):
+    endpoint, denied, _ = aws
+    env = {
+        "PATH": os.environ["PATH"],
+        "AWS_REGION": REGION,
+        "AWS_ACCESS_KEY_ID": "testing",
+        "AWS_SECRET_ACCESS_KEY": "testing",
+        "AWS_EC2_METADATA_DISABLED": "true",
+        "AWS_ENDPOINT_URL_DYNAMODB": endpoint,
+        "OPENCI_REGISTRY_TABLE": "runs",
+        "OPENCI_TRIGGER_ID": "demo",
+    }
+    if getattr(request, "param", None) == "no_credentials":
+        del env["AWS_ACCESS_KEY_ID"], env["AWS_SECRET_ACCESS_KEY"]
+        env["HOME"] = str(tmp_path)
+    with subprocess.Popen(
+        [str(Path(sys.executable).with_name("openci-pulumi")), "console", "--port", "0"],
+        env=env,
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            yield proc.stdout.readline().split()[-1]
+        finally:
+            proc.terminate()
+            denied.discard("Query")
+
+
+def get(console, **headers):
+    return requests.get(console + "api/runs", headers={"X-OpenCI": "console", **headers}, timeout=10)
+
+
+@pytest.mark.parametrize("console", ["no_credentials"], indirect=True)
+def test_missing_credentials(console):
+    response = get(console)
+    assert response.status_code == 503 and "credentials" in response.text
+
+
+def test_missing_config(tmp_path):
+    proc = subprocess.run(
+        [str(Path(sys.executable).with_name("openci-pulumi")), "console"],
+        env={},
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 2 and "OPENCI_TRIGGER_ID" in proc.stderr
+
+
+def test_installed_console(console, host, aws):
+    assert get(console).json()["runs"] == []
+    plan = host.run("pulumi plan pipeline demo")
+    assert len(get(console).json()["runs"]) == 1
+    host.run("pulumi apply pipeline demo step 1")
+    token = host.token()
+    host.run("pulumi apply confirm " + token)
+    host.run(host.api("report"))
+    data = get(console)
+    assert data.ok, data.text
+    for secret in (
+        token,
+        "intent_id",
+        "caller",
+        "state_digest",
+        "fingerprint",
+        "private",
+        "external_id",
+    ):
+        assert secret not in data.text
+    runs = data.json()["runs"]
+    assert len(runs) == 4
+    assert sum(r["intent"] for r in runs) == 1
+    assert "pr" not in next(r for r in runs if r["action"] == "report")
+    preview = next(r for r in runs if r["id"] == plan["run_id"])
+    assert preview["pr"] == 7
+    assert [f["name"] for f in preview["folders"]] == [FOLDER, OTHER]
+    assert preview["folders"][0]["changes"] == {"update": 1}
+    assert get(console, Origin="https://example.org").status_code == 403
+    assert get(console, Host="example.org").status_code == 403
+    assert requests.get(console + "api/runs").status_code == 404
+    assert requests.get(console + "api/runs?trigger=other").status_code == 404
+    assert requests.post(console + "api/runs").status_code == 501
+    assert requests.get(console + "icons.json").status_code == 404
+    _, denied, requests_seen = aws
+    assert {action for _, _, action in requests_seen} <= {"Query", "GetItem"}
+    denied.add("Query")
+    denied_response = get(console)
+    assert denied_response.status_code == 503
+    assert "credentials" in denied_response.text and "fixture denied" not in denied_response.text
+
+
+def test_console_paging_and_scope(host):
+    # The projected index is ALL. Cross DynamoDB's 1 MB page without exposing the padding.
+    ids = []
+    for i in range(5):
+        host.now += 1
+        row = host.run("pulumi drift " + FOLDER)
+        row.update(padding="z" * 300000, reason="<secret>")
+        host.db.put(row)
+        ids.append(row["run_id"])
+    host.settings["trigger_id"] = "different"
+    host.run("pulumi report " + OTHER)
+    reads = []
+    host.db.table.meta.client.meta.events.register(
+        "before-parameter-build.dynamodb", lambda params, **kw: reads.append(params.copy())
+    )
+    data = snapshot(host.db.table, "demo")
+    assert any("ExclusiveStartKey" in request for request in reads)
+    assert all(request.get("ConsistentRead") for request in reads if "Key" in request)
+    assert [r["id"] for r in data["runs"]] == ids[::-1]
+    assert "padding" not in json.dumps(data) and "<secret>" not in json.dumps(data)
+
+
+def test_drift_evidence(host):
+    run = host.run("pulumi drift pipeline demo")
+
+    def folder():
+        return snapshot(host.db.table, "demo")["runs"][0]["folders"][0]
+
+    assert folder()["drift"] is True
+    row = host.row
+    row.update(drift_detected=False)
+    host.db.put(row)
+    assert "drift" not in folder()
+    row.update(outcome="clean", changes={"same": 1})
+    host.db.put(row)
+    assert folder()["drift"] is False
+    row["review"] = [dict(op="same", type="<private>", count=1)]
+    host.db.put(row)
+    assert "drift" not in folder() and "<private>" not in json.dumps(folder())
+    row.update(status="failed", reason="secret")
+    host.db.put(row)
+    assert "drift" not in folder() and "reason" not in folder()
+    host.db.table.delete_item(Key={"pk": run["pk"], "sk": folder_key(FOLDER)})
+    assert folder() == {"name": FOLDER}
+    run.update(expire_ttl=1)
+    host.db.put(run)
+    assert snapshot(host.db.table, "demo")["runs"] == []
+
+
+@pytest.mark.skipif(not os.getenv("PLAYWRIGHT_PATH"), reason="Optional Chrome interaction checks")
+def test_browser(console, host):
+    host.now = -1200
+    for command in [
+        "report pipeline demo",
+        "plan " + OTHER,
+        "drift " + FOLDER,
+        "plan pipeline demo",
+        "drift pipeline demo",
+        "report " + OTHER,
+        "drift " + FOLDER,
+        "plan --destroy " + OTHER,
+        "report " + FOLDER,
+    ]:
+        host.run("pulumi " + command)
+        host.now += 90
+    host.row.update(managed=2, review=[dict(op="managed", type="aws:sqs/queue:Queue", count=2)])
+    host.db.put(host.row)
+    host.run("pulumi drift " + OTHER)
+    host.row = host.db.get("run#" + host.run_id, folder_key(OTHER))
+    clean = host.db.get("run#" + host.run_id)
+    clean["drift_detected"] = False
+    host.db.put(clean)
+    host.row.update(changes={"same": 1}, outcome="clean", drift_detected=False)
+    host.db.put(host.row)
+    host.now += 1
+    host.fail.add(IDENTITY)
+    host.run("pulumi drift " + FOLDER, "failed")
+    host.fail.clear()
+    host.now += 1
+    host.accept(host.api())
+    host.now += 1
+    host.run("pulumi plan " + FOLDER)
+    host.row.update(
+        changes={"delete": 1}, review=[dict(op="delete", type="aws:sqs/queue:Queue", count=1)]
+    )
+    host.db.put(host.row)
+    subprocess.run(["node", "tests/console.cjs", console], check=True, timeout=90)

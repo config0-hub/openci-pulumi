@@ -41,6 +41,8 @@ def target(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="openci-pulumi")
     commands = parser.add_subparsers(dest="command", required=True)
+    console = commands.add_parser("console", help="Browse the hosted registry on loopback")
+    console.add_argument("--port", type=int, default=8765)
     job = commands.add_parser("run", help="Execute one native operation")
     job.add_argument("--project-dir", required=True, type=Path)
     job.add_argument("--secrets-provider", help="For init only, awskms://... or passphrase for file://")
@@ -53,6 +55,10 @@ def main(argv=None):
         for name in ("account", "region", "stack", "backend"):
             command.add_argument("--" + name, required=True)
     args = parser.parse_args(argv)
+    if args.command == "console":
+        from .console import serve
+
+        return serve(args.port)
     try:
         expected = target(args)
         if args.command == "collect":
