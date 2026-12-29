@@ -39,6 +39,8 @@ def test_distribution(tmp_path):
     with tarfile.open(sdist) as archive:
         names = {name.partition("/")[2] for name in archive.getnames()}
         for name in (
+            "justfile",
+            "scripts/controller.py",
             "infra/hosted.yaml",
             "infra/demo-roles.yaml",
             "infra/registration.example.json",
