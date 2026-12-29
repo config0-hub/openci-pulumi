@@ -17,12 +17,14 @@ function detail(r){
   const account=r.folders.find(f=>f.account)?.account
   const busy=busyLabel(r)
   const used=r.reason==='Token already used. Do not resubmit. Check the previous run'
-  const warning=used?'Confirmation failed':busy||(r.uncertain?'Job outcome uncertain':'')
+  const confirmation=r.reason==='Head moved'?
+    'Head moved. Check the previous run. Do not resubmit while its outcome is uncertain.':used?r.reason+'.':''
+  const warning=confirmation?'Confirmation failed':busy||(r.uncertain?'Job outcome uncertain':'')
   const pipeline=r.pipeline?'Pipeline '+r.pipeline+(r.step?', step '+r.step:'')+'. ':''
   const selection=r.selection?pipeline+'Selected folders: '+r.selection.join(', ')+'. The run does not identify the busy target. ':''
-  const guidance=used?r.reason+'.':busy?
+  const guidance=confirmation||(busy?
     selection+'Check the owning run and engine job with an operator. Do not resubmit or clear locks while the outcome is uncertain.':
-    'Do not resubmit or clear locks. Ask an operator to check the owning run and engine job and reconcile the outcome before continuing.'
+    'Do not resubmit or clear locks. Ask an operator to check the owning run and engine job and reconcile the outcome before continuing.')
   const target=r.folders.length||r.pipeline?r.target:''
   const summary=[r.repo+' '+sourceLabel(r),r.verb+(target?' · '+target+stackLabel(r):'')+' · '+runDate(r),
     historical?'Historical check':'',r.finding,r.key!==r.id?'Folder: '+r.execution:'','Run: '+r.status,warning,warning?guidance:'',r.sha,r.id].filter(Boolean).join('\n')

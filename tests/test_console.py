@@ -384,6 +384,32 @@ def test_browser_recovery(console, host):
     subprocess.run(["node", "tests/console.cjs", console, "recovery", *ids], check=True, timeout=90)
 
 
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+def test_head_moved_before_confirmation_check(console, host, action):
+    plan = "plan --destroy" if action == "destroy" else "plan"
+    host.run(f"pulumi {plan} {FOLDER}")
+    host.run(f"pulumi {action} {FOLDER}")
+    token = host.token()
+    commands = [f"{action} confirm {token}", f"{action} {FOLDER}", f"{plan} {FOLDER}"]
+    ids = [host.accept(host.hook("pulumi " + command))["run_id"] for command in commands]
+    host.head = "b" * 40
+    for run_id in ids:
+        host.run_id = run_id
+        host.step("prepare")
+        assert "Head moved" in host.comments[-1]
+    advice = "Check the previous run. Do not resubmit while its outcome is uncertain."
+    assert host.comments[-3].endswith(advice)
+    data = get(console)
+    assert token not in data.text
+    views = {r["id"]: r for r in data.json()["runs"]}
+    assert views[ids[0]]["reason"] == "Head moved" and views[ids[0]]["folders"] == []
+    assert all("reason" not in views[key] for key in ids[1:])
+    if os.getenv("PLAYWRIGHT_PATH"):
+        subprocess.run(
+            ["node", "tests/console.cjs", console, "moved", advice, *ids], check=True, timeout=90
+        )
+
+
 @pytest.mark.skipif(not os.getenv("PLAYWRIGHT_PATH"), reason="Optional Chrome interaction checks")
 def test_browser_history_and_confirmations(console, host):
     host.now = -600

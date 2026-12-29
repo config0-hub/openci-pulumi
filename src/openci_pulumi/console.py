@@ -157,6 +157,16 @@ def run_view(table, run, now):
             result["selection"] = folders(run["selection"])
     elif run.get("reason") == USED_TOKEN:
         result["reason"] = USED_TOKEN
+    elif (
+        action in evidence.MUTATIONS
+        and "confirm" in run
+        and run["status"] == "failed"
+        and run.get("failure_stage") == "prepare"
+        and run.get("reason") == "Head moved"
+        and not run.get("selection")
+    ):
+        # Prepare checks the head before it can check the token.
+        result["reason"] = "Head moved"
     if action == "drift" and type(run.get("drift_detected")) is bool:
         result["drift"] = run["drift_detected"]
     if pipeline:

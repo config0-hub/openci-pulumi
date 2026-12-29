@@ -24,6 +24,24 @@ async function check(browser,mobile){
   }
   const loc=s=>page.locator(s)
   const click=s=>loc(s).first().click()
+  if(process.argv[3]==='moved'){
+    const [advice,confirmation,...ordinary]=process.argv.slice(4)
+    await page.goto(base)
+    for(const id of [confirmation,...ordinary]){
+      await click('[data-key="'+id+'"] .open')
+      const detail=await loc('.detail').innerText(),copy=await loc('.next button').getAttribute('data-copy')
+      for(const text of [detail,copy]){
+        if(id===confirmation){
+          assert(text.includes('Head moved. '+advice))
+          assert.doesNotMatch(text,/already used|Job outcome uncertain|engine job|clear locks/i)
+        }else assert.doesNotMatch(text,/Confirmation failed|Do not resubmit/)
+      }
+      await click('#back')
+    }
+    assert.deepEqual(errors,[])
+    await page.close()
+    return
+  }
   if(process.argv[3]==='history'){
     const [duplicate,...destroy]=process.argv.slice(4)
     if(mobile)await page.setViewportSize({width:430,height:800})
