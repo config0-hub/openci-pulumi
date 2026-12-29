@@ -619,6 +619,28 @@ def test_invalid_predecessor_retention_denies_intent(host, ttl):
     h.run("pulumi apply pipeline demo step 2", "failed")
 
 
+@pytest.mark.parametrize("stage", ["prepare", "submit"])
+def test_config_read_timeout_before_dispatch(host, monkeypatch, stage):
+    def timeout(*args):
+        raise TimeoutError("private-value")
+
+    host.run_id = host.accept(host.hook("pulumi drift " + FOLDER))["run_id"]
+    if stage == "submit":
+        host.step("prepare")
+    monkeypatch.setattr(github.GitHub, "file", timeout)
+    if stage == "prepare":
+        host.step("prepare")
+    else:
+        host.step("submit", folder=FOLDER)
+    host.step("finish")
+    run = host.db.get("run#" + host.run_id)
+    assert run["status"] == "infrastructure_error" and not host.requests
+    assert "owner" not in (host.db.get("stack#" + IDENTITY) or {})
+    reply = host.comments[-1]
+    assert "not dispatched" in reply and "Drift is unknown" in reply
+    assert "owning run" not in reply and "private-value" not in reply
+
+
 @pytest.mark.parametrize("error", ["sts", "refusal", "denied"])
 def test_known_undispatched_releases(host, error, monkeypatch):
     h = host
@@ -640,6 +662,9 @@ def test_known_undispatched_releases(host, error, monkeypatch):
 
             patch.setattr(h, "invoke", denied)
         h.run(h.api(), "infrastructure_error")
+        h.run("pulumi plan " + FOLDER, "infrastructure_error")
+    assert h.row["dispatch_possible"] is False
+    assert "not dispatched" in h.comments[-1] and "owning run" not in h.comments[-1]
     assert "owner" not in h.db.get("stack#" + IDENTITY)
     h.run("pulumi plan " + FOLDER)
 
@@ -656,6 +681,19 @@ def test_uncertain_ack_locks(host, ack):
     host.ack = ack
     host.run(host.api(), "infrastructure_error")
     assert host.db.get("stack#" + IDENTITY)["owner"] == host.run_id
+
+
+def test_uncertain_submission_takes_priority_over_definite_refusal(host):
+    host.run_id = host.accept(host.hook("pulumi plan pipeline demo"))["run_id"]
+    host.step("prepare")
+    host.ack = {"status": "error", "errors": ["private-value"]}
+    host.step("submit", folder=FOLDER)
+    host.ack = {"status": "error", "error": "private-value"}
+    host.step("submit", folder=OTHER)
+    host.step("finish")
+    assert "owner" not in host.db.get("stack#" + IDENTITY)
+    assert host.db.get("stack#pulumistate/settings")["owner"] == host.run_id
+    assert "Do not resubmit" in host.comments[-1] and "private-value" not in host.comments[-1]
 
 
 def terminal_event(run_id, status="ABORTED"):
@@ -780,6 +818,8 @@ def test_codebuild_rejections(host, monkeypatch, code, attempts, locked):
     h.step("finish")
     assert ("owner" in h.db.get("stack#" + IDENTITY)) is locked
     assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
+    assert ("Do not resubmit" in h.comments[-1]) is locked
+    assert ("not dispatched" in h.comments[-1]) is not locked
 
 
 def test_controller_abort_notifies_once_after_cleanup(host, monkeypatch):
@@ -1063,6 +1103,7 @@ def test_pipeline_errors_are_named_and_safe(host, source, monkeypatch):
     assert ".openci_pulumi/pipelines/demo.yaml" in run["reason"]
     assert "!!" not in run["reason"] and "bad" not in run["reason"]
     assert run["reason"] in host.comments[-1]
+    assert "owning run" not in host.comments[-1]
     assert "private-value" not in str([host.comments, run])
     assert not host.assumes and not host.requests and not host.db.get("stack#" + IDENTITY)
 
@@ -1139,6 +1180,7 @@ def test_pipeline_preflight_rejects_entire_selection(host, action, path, invalid
     assert run["failure_stage"] == "prepare"
     assert not host.db.get("stack#" + IDENTITY)
     assert OTHER in host.comments[-1]
+    assert "owning run" not in host.comments[-1]
     assert "private-invalid-yaml" not in str([host.comments, run])
 
 

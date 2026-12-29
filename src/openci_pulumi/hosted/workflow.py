@@ -230,7 +230,17 @@ def poll(db, run, folder):
 
 def guidance(run, rows):
     reasons = {run.get("reason"), *(row.get("reason") for row in rows)}
-    if run["status"] == "infrastructure_error" or reasons & {"Target busy", "stack locked", "Lock lost"}:
+    lock_issue = reasons & {"Target busy", "stack locked", "Lock lost"}
+    if run["status"] == "infrastructure_error" and not lock_issue:
+        errors = [row for row in rows if row["status"] == "infrastructure_error"]
+        # Match release's fallback for older rows. Abort omits rows even after dispatch.
+        possible = any(row.get("dispatch_possible", bool(row.get("execution_id"))) for row in errors)
+        if (not rows and run.get("failure_stage") == "prepare") or (errors and not possible):
+            return (
+                "Jobs with infrastructure errors were not dispatched. "
+                "Check the controller run and correct the cause before making a new request."
+            )
+    if run["status"] == "infrastructure_error" or lock_issue:
         return (
             "Check the owning run and engine job with an operator. "
             "Do not resubmit or clear locks while the outcome is uncertain."
