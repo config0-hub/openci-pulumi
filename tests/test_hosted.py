@@ -472,13 +472,13 @@ def test_two_checkpoint_pipeline_and_reverse_delete(host):
         folders = [FOLDER, OTHER] if action == "apply" else [OTHER, FOLDER]
         assert h.comments[-1].index(folders[0]) < h.comments[-1].index(folders[1])
         h.run(second, "failed")
-        assert command in h.comments[-1] and first in h.comments[-1]
+        assert first in h.comments[-1] and command not in h.comments[-1]
         h.run(first)
         h.run(f"pulumi {action} confirm " + h.token())
         assert h.mutations[-1] == (expected[0], action)
         assert h.comments[-1].index(command) < h.comments[-1].index(second)
         h.run(second, "failed")
-        assert command in h.comments[-1]
+        assert command in h.comments[-1] and first not in h.comments[-1]
         h.now += 2
         h.run(command)
         assert second in h.comments[-1]
@@ -1322,6 +1322,57 @@ def test_secret_smuggling_in_review_is_rejected(host):
             transport.proof(h.row, h.result)
 
 
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_oversized_pr_review_never_authorizes_or_hides_uncertain_jobs(host, uncertain):
+    from openci_pulumi.results import MARKER
+
+    h = host
+    types = [f"aws:{'a' * 93}{i}:{'B' * 96}" for i in range(100)]
+    for target in h.settings["targets"].values():
+        target["review_types"] = types
+    execute = h.execute
+
+    def large_review(*args):
+        code, output = execute(*args)
+        result = json.loads(output.removeprefix(MARKER))
+        result["changes"] = {"create": 100, "update": 100}
+        result["review"] = [
+            dict(type=kind, count=1, op=op) for kind in types for op in result["changes"]
+        ]
+        return code, MARKER + json.dumps(result)
+
+    h.execute = large_review
+    third = "examples/third"
+    if uncertain:
+        h.settings["targets"][third] = dict(h.target, prefix="third")
+        h.pipeline["steps"].append({"folder": third})
+        request = h.github
+        h.github = lambda path, body=None: request(path.replace(third, FOLDER), body)
+    h.run_id = h.accept(h.hook("pulumi plan pipeline demo"))["run_id"]
+    for folder in h.step("prepare")["folders"]:
+        h.invalid_ack = folder == third
+        if h.step("submit", folder=folder)["pending"]:
+            h.engine(h.requests[-1])
+            assert not h.step("poll", folder=folder)["pending"]
+    h.step("finish")
+    h.step("finish")
+    run = h.db.get("run#" + h.run_id)
+    assert run["notification_failed"]
+    assert run["status"] == ("infrastructure_error" if uncertain else "failed")
+    assert "owner" not in h.db.get("stack#" + IDENTITY)
+    notice, reply = h.comments
+    assert "accepted" in notice and "Review too large" in reply and h.run_id in reply
+    assert "pulumi apply" not in reply and types[0] not in reply
+    if uncertain:
+        assert h.db.get("stack#pulumistate/third")["owner"] == h.run_id
+        assert third in reply and "infrastructure_error" in reply
+        assert "Do not resubmit" in reply and "lock" in reply and "engine" in reply
+    else:
+        assert "failed" in reply
+        h.run("pulumi apply pipeline demo step 1", "failed")
+        assert not h.mutations
+
+
 def test_interrupted_map_item_keeps_only_ambiguous_lock(host):
     h = host
     h.run_id = h.accept(h.hook("pulumi plan pipeline demo"))["run_id"]
@@ -1338,6 +1389,7 @@ def test_interrupted_map_item_keeps_only_ambiguous_lock(host):
     assert "owner" not in h.db.get("stack#pulumistate/settings")
     assert h.db.get("stack#" + IDENTITY)["owner"] == h.run_id
     assert "previewed" in h.comments[-1] and "infrastructure_error" in h.comments[-1]
+    assert "Do not resubmit" in h.comments[-1]
 
 
 def test_engine_fallback_keeps_uncertain_mutation_locked(host):

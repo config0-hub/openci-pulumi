@@ -13,7 +13,7 @@ from ..results import Failure, require
 from . import gates, transport
 from .engine import ResourceRefused
 from .evidence import BINDING, COMMAND_ERRORS
-from .github import GitHub
+from .github import COMMENT_LIMIT, GitHub
 from .registry import Registry, folder_key, registration
 
 TERMINAL = ("succeeded", "failed", "infrastructure_error")
@@ -262,6 +262,8 @@ def guidance(run, rows):
             return f"Run `{gates.read_command(action, selection)}` on this PR at the new head."
         plan = gates.plan_command(action, selection)
         advice = f"Run `{plan}` on this PR and review the fresh preview."
+        if "Replan after current checkpoints" in reasons:
+            return advice
         if checkpoint.get("step_index", 1) > 1:
             first = gates.request_command(action, dict(checkpoint, step_index=1))
             advice += f" If earlier checkpoints are missing or invalid, restart with `{first}`."
@@ -278,16 +280,18 @@ def guidance(run, rows):
     return ""
 
 
-def summary(run, rows):
+def summary(run, rows, *, compact=False):
     action = run["action"]
     text = f"openci-pulumi **{action} {run['status']}** · `{run['run_id']}` at `{run['commit_hash']}`"
+    if compact:
+        text += "\n\nReview too large for a PR comment. Check the folder records in the registry."
     for position, row in enumerate(rows, 1):
         label = row.get("reason", row.get("outcome", row["status"]))
         prefix = (
             f"Step {position} · " if run.get("pipeline") and action in gates.PREVIEW.values() else ""
         )
         text += f"\n\n{prefix}**`{row['folder']}`** {label}"
-        if "managed" in row:
+        if not compact and "managed" in row:
             text += f" · {row['managed']} managed in `{row['project']}/{row['stack']}`"
             if row["changes"]:
                 text += " · " + ", ".join(f"{op} {n}" for op, n in row["changes"].items())
@@ -356,7 +360,14 @@ def finish(db, git, run, failure=None):
     ):
         try:
             require(db.claim_reply(run["pk"], "summary"), "Summary already claimed")
-            git.comment(run["notification_target"]["pr_number"], summary(run, rows))
+            text = summary(run, rows)
+            if len(text) >= COMMENT_LIMIT:
+                # Keep the uncertainty warning. A partial review cannot authorize a change.
+                run["notification_failed"] = True
+                if run["status"] == "succeeded" and run["action"] in gates.PREVIEW.values():
+                    run["status"] = "failed"
+                text = summary(run, rows, compact=True)
+            git.comment(run["notification_target"]["pr_number"], text)
         except (Failure, HTTPException, OSError, ValueError, RuntimeError, BotoCoreError, ClientError):
             run["notification_failed"] = True
             if run["action"] in ("plan", "plan_destroy"):

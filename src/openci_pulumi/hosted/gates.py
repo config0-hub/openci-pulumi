@@ -113,10 +113,11 @@ def predecessors(db, run, source, configs, targets, index):
             and binding(previous) == binding(run)
             and previous["checkpoint"] == expected
             and previous["jobs"] == [name]
-            and previous["predecessors"] == prefix
-            and previous["updated_at"] < source["created_at"],
-            "Replan after current checkpoints",
+            and previous["predecessors"] == prefix,
+            f"Step {position} needs a successful confirmation. Check prior runs and review the "
+            f"preview before requesting `{request_command(run['action'], expected)}`",
         )
+        require(previous["updated_at"] < source["created_at"], "Replan after current checkpoints")
         row = db.get(previous["pk"], folder_key(name))
         require(
             retained(row)

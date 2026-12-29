@@ -11,6 +11,8 @@ import yaml
 
 from ..results import Failure, require
 
+COMMENT_LIMIT = 60000
+
 
 class ClosedPullRequest(Failure):
     """Trusted repository and operator, but the PR is closed."""
@@ -189,7 +191,7 @@ class GitHub:
         return sha
 
     def comment(self, pr, text):
-        require(len(text) < 60000, "Review too large")
+        require(len(text) < COMMENT_LIMIT, "Review too large")
         self.request(f"issues/{pr}/comments", {"body": text})
 
     def file(self, sha, name):
