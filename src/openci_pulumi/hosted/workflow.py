@@ -254,7 +254,12 @@ def guidance(run, rows):
         "state changed",
     }:
         if not selection.get("pipeline") and not selection.get("folders"):
+            if "confirm" in run and "Head moved" in reasons:
+                # Prepare rejected the head before verifying the token or its consumer.
+                return "Check the previous run. Do not resubmit while its outcome is uncertain."
             return "Preview the current head and request a new confirmation."
+        if action in ("drift", "report"):
+            return f"Run `{gates.read_command(action, selection)}` on this PR at the new head."
         plan = gates.plan_command(action, selection)
         advice = f"Run `{plan}` on this PR and review the fresh preview."
         if checkpoint.get("step_index", 1) > 1:

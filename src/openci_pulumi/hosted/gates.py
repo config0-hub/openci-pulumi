@@ -17,11 +17,15 @@ PREVIEW_LIMIT = {
 USED_TOKEN = "Token already used. Do not resubmit. Check the previous run"
 
 
-def plan_command(action, selection):
-    flag = " --destroy" if action in ("destroy", "plan_destroy") else ""
+def read_command(verb, selection):
     pipeline = selection.get("pipeline")
     target = f"pipeline {pipeline}" if pipeline else ",".join(selection["folders"])
-    return f"pulumi plan{flag} {target}"
+    return f"pulumi {verb} {target}"
+
+
+def plan_command(action, selection):
+    verb = "plan --destroy" if action in ("destroy", "plan_destroy") else "plan"
+    return read_command(verb, selection)
 
 
 def request_command(action, selection):
@@ -50,7 +54,9 @@ def token_record(db, run):
     )
     require(
         intent["commit_hash"] == sha,
-        f"Head moved since review. Start again with `{plan_command(run['action'], intent)}`",
+        USED_TOKEN
+        if intent["used"] is not False
+        else f"Head moved since review. Start again with `{plan_command(run['action'], intent)}`",
     )
     issuer = db.get("run#" + intent["intent_run_id"])
     require(

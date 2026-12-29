@@ -319,6 +319,68 @@ def test_confirmation_notice_once_even_if_response_lost(host, monkeypatch, actio
     assert len(h.mutations) == 1 and "sensitive-output" not in str(h.db.table.scan())
 
 
+@pytest.mark.parametrize(
+    "command,phase",
+    [
+        ("pulumi drift pipeline demo", "prepare"),
+        (f"pulumi report {FOLDER}", "prepare"),
+        (f"pulumi drift {OTHER},{FOLDER}", "submit"),
+        ("pulumi report pipeline demo", "submit"),
+        (f"pulumi plan {FOLDER},{OTHER}", "prepare"),
+        ("pulumi plan --destroy pipeline demo", "submit"),
+    ],
+)
+def test_moved_head_preserves_read_command(host, command, phase):
+    host.run_id = host.accept(host.hook(command))["run_id"]
+    if phase == "prepare":
+        host.head = "b" * 40
+    prepared = host.step("prepare")
+    if phase == "submit":
+        host.head = "b" * 40
+        for folder in prepared["folders"]:
+            assert not host.step("submit", folder=folder)["pending"]
+    host.step("finish")
+    reply = host.comments[-1]
+    assert "Head moved" in reply and f"`{command}`" in reply
+    if not command.startswith("pulumi plan"):
+        assert "pulumi plan" not in reply and "preview" not in reply
+    assert not host.requests
+
+
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+def test_unresolved_confirmation_after_push_never_suggests_restarting(host, action):
+    h = host
+    plan = "plan --destroy" if action == "destroy" else "plan"
+    h.run(f"pulumi {plan} {FOLDER}")
+    h.run(f"pulumi {action} {FOLDER}")
+    token = h.token()
+    confirm = f"pulumi {action} confirm {token}"
+    h.run_id = owner = h.accept(h.hook(confirm))["run_id"]
+    h.now += h.step("prepare")["wait"]
+    assert h.step("submit", folder=FOLDER)["pending"]
+    h.step("abort")
+
+    h.head = h.source_sha = "b" * 40
+    other = "apply" if action == "destroy" else "destroy"
+    h.run(f"pulumi {other} confirm {token}", "failed")
+    assert "Wrong token" in h.comments[-1] and "used" not in h.comments[-1]
+    h.run(confirm, "failed")
+    assert "already used" in h.comments[-1]
+
+    # The head can also move before Prepare can validate the token.
+    h.run_id = h.accept(h.hook(confirm))["run_id"]
+    h.head = "c" * 40
+    h.step("prepare")
+    assert "Head moved" in h.comments[-1] and "used" not in h.comments[-1]
+    for reply in h.comments[-2:]:
+        assert "Do not resubmit" in reply and "previous run" in reply
+        assert "pulumi plan" not in reply and "new confirmation" not in reply
+        assert FOLDER not in reply and token not in reply
+    assert h.db.get("intent#" + token)["consumer"] == owner
+    assert h.db.get("stack#" + IDENTITY)["owner"] == owner
+    assert len(h.requests) == 2
+
+
 def test_moved_head_identifies_correctly_bound_token_only(host):
     h = host
     two_targets(h)

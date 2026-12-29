@@ -226,9 +226,14 @@ Restart at step 1 after a new preview if necessary.
 For the demo, apply changes `examples/messages` first and `examples/settings`
 second. Destroy starts with `examples/settings`. Use the step numbers in the
 current preview. A folder preview or an API run cannot replace the full PR
-preview between steps. If the head moved, preview the new commit and obtain
+preview between steps. If a push interrupts a drift check or report, repeat
+the same read on the same folders or pipeline at the new head.
+
+For an unused confirmation after a push, preview the new commit and obtain
 any required approval again. If only the token expired, request a new one
-while the preview is still current.
+while the preview is still current. If a token was already used or the
+previous run's outcome is uncertain, [check that run](#if-a-run-stalls-or-the-target-stays-busy)
+before proceeding. A push does not cancel a dispatched job.
 
 ### What authorizes a change
 
