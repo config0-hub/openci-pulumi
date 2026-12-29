@@ -149,6 +149,8 @@ def run_view(table, run, now):
             folder_view(run, name, read(table, run["pk"], folder_key(name), now)) for name in names
         ],
     )
+    if run.get("reason") == "Target busy":
+        result["reason"] = "Target busy"
     if action == "drift" and type(run.get("drift_detected")) is bool:
         result["drift"] = run["drift_detected"]
     if pipeline:

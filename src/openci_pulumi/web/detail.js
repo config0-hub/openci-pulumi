@@ -15,9 +15,12 @@ function newerLinks(r){
 function detail(r){
   const historical=historicalCheck(r)
   const account=r.folders.find(f=>f.account)?.account
-  const guidance='Do not resubmit or clear locks. Ask an operator to check the owning run and engine job and reconcile the outcome before continuing.'
+  const warning=r.reason==='Target busy'?'Target busy':r.uncertain?'Job outcome uncertain':''
+  const guidance=r.reason==='Target busy'?
+    'Check the owning run and engine job with an operator. Do not resubmit or clear locks while the outcome is uncertain.':
+    'Do not resubmit or clear locks. Ask an operator to check the owning run and engine job and reconcile the outcome before continuing.'
   const summary=[r.repo+' '+sourceLabel(r),r.verb+' · '+r.target+stackLabel(r)+' · '+runDate(r),
-    historical?'Historical check':'',r.finding,r.drift&&r.key!==r.id?'Folder: '+r.execution:'','Run: '+r.status,r.uncertain?guidance:'',r.sha,r.id].filter(Boolean).join('\n')
+    historical?'Historical check':'',r.finding,r.key!==r.id?'Folder: '+r.execution:'','Run: '+r.status,warning,warning?guidance:'',r.sha,r.id].filter(Boolean).join('\n')
   $('#content').innerHTML=`<article class="frame detail">
    <div class="crumb"><a class="link" href="${url()}" id="back">${ico('arrow-left',16)}Back to ${isDrift()?'Drift':'Runs'}</a>
     <span class="runid">Run ID <code title="${r.id}">${r.id.slice(0,8)}…${r.id.slice(-6)}</code>${copy(r.id,'run ID')}</span></div>
@@ -26,7 +29,7 @@ function detail(r){
     <div class="verdict${historical?' past-result':''}">${historical?'<span class="selection-age">Historical check</span>':''}${pair(r)}</div>
     <div class="runwhen">${ico('clock-3')}${runDate(r)}</div>
    </div>
-   ${r.uncertain?`<div class="banner warn">${ico('triangle-alert',20)}<div><h2>Job outcome uncertain</h2><p>${guidance}</p></div></div>`:''}
+   ${warning?`<div class="banner warn">${ico('triangle-alert',20)}<div><h2>${warning}</h2><p>${guidance}</p></div></div>`:''}
    ${newerLinks(r)}
    <dl class="facts panel">
     ${fact('Repository',ico('github')+esc(r.repo))}
@@ -77,8 +80,8 @@ function targetHistory(r){
   }).join('')}</div>`
 }
 function evidence(r){
-  const message=r.drift&&r.key!==r.id&&records.get(r.id).failed?`<a class="link" href="${url(r.id)}">Overall run failed</a>`:
-    r.notification_failed?'GitHub notification failed':r.failed?esc(r.status):
+  const message=r.key!==r.id&&records.get(r.id).failed?`<a class="link" href="${url(r.id)}">Overall run failed</a>`:
+    r.notification_failed?'GitHub notification failed':r.failed?esc(r.key===r.id?r.status:r.folders[0].status):
     r.running?'In progress':r.intent?'Request recorded. No mutation was run.':
     r.expired?'Preview expired':r.risk?'Review deletions and replacements':!r.complete?'Incomplete evidence':''
   const banner=message?`<div class="banner ${r.failed?'bad':r.risk||r.expired?'warn':'neutral'}">${ico(r.risk?'triangle-alert':'info',20)}<h2>${message}</h2></div>`:''

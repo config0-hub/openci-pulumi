@@ -24,6 +24,33 @@ async function check(browser,mobile){
   }
   const loc=s=>page.locator(s)
   const click=s=>loc(s).first().click()
+  if(process.argv[3]==='failures'){
+    const [busy,...partial]=process.argv.slice(4)
+    await page.goto(base+'#/pulumi/runs/'+busy)
+    assert.match(await loc('.detail').innerText(),/Target busy[\s\S]*owning run and engine job with an operator.*Do not resubmit or clear locks while the outcome is uncertain/)
+    assert.doesNotMatch(await loc('.verdict').innerText(),/Uncertain/)
+    assert.match(await loc('.next button').getAttribute('data-copy'),/Target busy[\s\S]*Do not resubmit/)
+    for(const id of partial){
+      await page.goto(base+'#/pulumi/runs/'+id)
+      await click('.summary a:has-text("examples/messages")')
+      await loc('.detailtitle h1:has-text("examples/messages")').waitFor()
+      assert.equal(await loc('.verdict').innerText(),'Completed')
+      assert.match(await loc('.next button').getAttribute('data-copy'),/Folder: Completed\nRun: failed/)
+      assert.match(await loc('.nativefacts').innerText(),/succeeded[\s\S]*openci-messages\/inbox/)
+      await click('[data-pane=history]')
+      assert.equal(await loc('.hist-row[aria-current] .hist-flags').innerText(),'Completed')
+      await click('[data-pane=evidence]')
+      await click('.banner a')
+      await loc('.summary a').first().waitFor()
+      assert.equal(await loc('.verdict').innerText(),'Failed')
+      await click('.summary a:has-text("examples/settings")')
+      await loc('.detailtitle h1:has-text("examples/settings")').waitFor()
+      assert.equal(await loc('.verdict').innerText(),'Failed')
+    }
+    assert.deepEqual(errors,[])
+    await page.close()
+    return
+  }
   if(accepted){
     // Replay the installed CLI's pre-Prepare response once. Refresh reads the live Moto table.
     await page.route(base+'api/runs',route=>route.fulfill({contentType:'application/json',body:accepted}),{times:1})
@@ -31,6 +58,7 @@ async function check(browser,mobile){
     await click('.leaf .open')
     await click('.summary a:has-text("examples/messages")')
     await loc('.detailtitle h1:has-text("examples/messages")').waitFor()
+    assert.equal(await loc('.verdict').innerText(),'Unknown')
     const link=page.url()
     await Promise.all([page.waitForResponse(r=>r.url()===base+'api/runs'),click('[data-act=refresh]')])
     await loc('[data-act=refresh]:enabled').waitFor()

@@ -17,7 +17,7 @@ function describe(run,folders,key){
   const drift=run.action==='drift', plan=['plan','plan_destroy'].includes(run.action)
   const single=folders.length===1?folders[0]:null
   const batch=folders===run.folders
-  const outcome=drift&&!batch?single.status:run.status
+  const outcome=batch?run.status:single.status
   const state=outcome?execution(outcome):'Unknown'
   const failed=state==='Failed', running=state==='In progress'
   const target=single?.name||run.pipeline||(folders.length?folders.length+' folders':verbs[run.action])

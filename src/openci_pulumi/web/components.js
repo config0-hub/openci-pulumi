@@ -188,6 +188,7 @@ function result(r){
   if(historicalCheck(r))return `<span class="past-result">${status(r.finding)}<small>Historical</small></span>`
   if(r.drift)return status(r.finding)
   if(r.uncertain)return '<span class="warn">Do not resubmit</span>'
+  if(r.reason==='Target busy')return '<span class="warn">Target busy</span>'
   if(r.failed)return '<span class="bad">Failed</span>'
   if(r.running)return '<span class="muted">'+(r.status==='accepted'?'Accepted':'Running…')+'</span>'
   if(r.intent)return '<span>Intent issued</span>'

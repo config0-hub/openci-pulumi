@@ -117,7 +117,7 @@ def test_console_paging_and_scope(host):
     for i in range(5):
         host.now += 1
         row = host.run("pulumi drift " + FOLDER)
-        row.update(padding="z" * 300000, reason="<secret>")
+        row.update(padding="z" * 300000, reason="Target busy: <secret>")
         host.db.put(row)
         ids.append(row["run_id"])
     host.settings["trigger_id"] = "different"
@@ -131,6 +131,7 @@ def test_console_paging_and_scope(host):
     assert all(request.get("ConsistentRead") for request in reads if "Key" in request)
     assert [r["id"] for r in data["runs"]] == ids[::-1]
     assert "padding" not in json.dumps(data) and "<secret>" not in json.dumps(data)
+    assert all("reason" not in run for run in data["runs"])
 
 
 def test_drift_evidence(host):
@@ -306,6 +307,30 @@ def test_browser_transitions(console, host, monkeypatch):
         ["node", "tests/console.cjs", console, "transitions"],
         input=json.dumps(accepted),
         text=True,
+        check=True,
+        timeout=90,
+    )
+
+
+@pytest.mark.skipif(not os.getenv("PLAYWRIGHT_PATH"), reason="Optional Chrome interaction checks")
+def test_browser_partial_and_busy(console, host):
+    host.fail.add("pulumistate/settings")
+    partial = []
+    for action in ("plan", "plan --destroy", "report"):
+        run = host.run(f"pulumi {action} pipeline demo", "failed")
+        partial.append(run["run_id"])
+        host.now += 1
+    host.fail.clear()
+    submit_change(host, "apply")
+    assert host.step("submit", folder=FOLDER)["pending"]
+    host.step("abort")
+    owner = host.run_id
+    host.now += 1
+    busy = host.run("pulumi plan " + FOLDER, "failed")
+    assert busy["reason"] == "Target busy"
+    assert host.db.get("stack#" + IDENTITY)["owner"] == owner != busy["run_id"]
+    subprocess.run(
+        ["node", "tests/console.cjs", console, "failures", busy["run_id"], *partial],
         check=True,
         timeout=90,
     )
