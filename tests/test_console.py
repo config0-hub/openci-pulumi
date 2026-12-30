@@ -11,6 +11,7 @@ import requests
 from botocore.exceptions import ClientError
 
 from openci_pulumi.console import snapshot
+from openci_pulumi.hosted import transport, workflow
 from openci_pulumi.hosted.engine import FINALIZER_ERRORS
 from openci_pulumi.hosted.registry import folder_key
 from openci_pulumi.results import MARKER
@@ -162,11 +163,16 @@ def test_drift_evidence(host):
 
 
 @pytest.mark.skipif(not os.getenv("PLAYWRIGHT_PATH"), reason="Optional Chrome interaction checks")
-def test_browser(console, host):
+def test_browser(console, host, monkeypatch):
+    monkeypatch.setattr(transport, "time", workflow.time)
+    host.now = -4500
+    expired = host.run("pulumi plan " + OTHER)
+    row = host.db.get(expired["pk"], folder_key(OTHER))
+    row.update(changes={"replace": 1})
+    host.db.put(row)
     host.now = -1200
     for command in [
         "report pipeline demo",
-        "plan " + OTHER,
         "drift " + FOLDER,
         "plan pipeline demo",
         "drift pipeline demo",

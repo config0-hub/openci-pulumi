@@ -11,22 +11,23 @@ function revealRow(link){
   if(bounds.top<visibleTop+8)scrollRoot.scrollTop+=Math.floor(bounds.top-visibleTop-8)
   else if(bounds.bottom>bottom-8)scrollRoot.scrollTop+=Math.ceil(bounds.bottom-bottom+8)
 }
-function rememberDetail(){
+function rememberDetail(link=history.state?.link){
   // Traversal can change the URL before hashchange replaces the old detail.
   if(!current||location.hash!==url(current.key))return
   const pane=$('[data-pane][aria-pressed=true]')?.dataset.pane
   const scroll=scrollRoot.scrollTop
-  if(pane&&(history.state?.pane!==pane||history.state.scroll!==scroll)){
-    history.replaceState({pane,scroll},'')
+  if(pane!=='history')link=null
+  if(pane&&(history.state?.pane!==pane||history.state.scroll!==scroll||history.state.link!==link)){
+    history.replaceState({pane,scroll,link},'')
   }
 }
-function route(initialLoad=false){
+function route(refreshing=false){
   const [,,v,id]=location.hash.split('/')
   view=v==='drift'?'drift':'runs'
   state=states[view]??=initial()
   current=records.get(id)
   document.title=`${current?current.verb+(current.folders.length||current.pipeline?' · '+current.target:''):isDrift()?'Drift':'Runs'} — OpenCI Pulumi`
-  if(dialog.open)dialog.close()
+  if(dialog.open&&!refreshing)dialog.close()
   disconnectMap()
   mast()
   $('[data-act=refresh]').disabled=loading
@@ -40,8 +41,22 @@ function route(initialLoad=false){
     (state.lastCheck&&$(`[data-check="${state.lastCheck}"]`))||$(`[data-id="${state.last}"]:not([hidden] *)`)
   )
   scrollRoot.scrollTop=current?history.state?.scroll||0:state.scroll
-  if(!initialLoad)(remembered||$('#content')).focus({preventScroll:true})
-  if(remembered)revealRow(remembered)
+  if(!refreshing){
+    const link=current&&history.state?.link&&$(`a.hist-row[href="${history.state.link}"]`)
+    const destination=link||remembered||$('#content')
+    destination.focus({preventScroll:true})
+  }
+  if(remembered&&!dialog.open)revealRow(remembered)
+}
+// A refresh replaces the controls, including the one a modal would return to.
+function restoreFocus(el){
+  if(el.isConnected||dialog.open)return
+  if(document.activeElement!==document.body&&!dialog.contains(document.activeElement))return
+  const key=el.getAttributeNames().find(name=>name.startsWith('data-'))
+  const control=el.id?document.getElementById(el.id):
+    key?$(`[${key}="${CSS.escape(el.getAttribute(key))}"]`):
+    el.href&&[...document.links].find(a=>a.href===el.href&&a.className===el.className)
+  control?.focus({preventScroll:true})
 }
 async function refresh(){
   if(loading)return
@@ -59,7 +74,11 @@ async function refresh(){
   }
   if(error){rows=[];checks=[];records.clear();historyByTarget.clear();snapshot=null}
   loading=false
+  const active=document.activeElement
+  const selection=active.id==='search'&&[active.selectionStart,active.selectionEnd,active.selectionDirection]
   route(true)
+  restoreFocus(active)
+  if(selection)$('#search')?.setSelectionRange(...selection)
 }
 function update(patch={},page=0,paging=false){
   state.collapsed.clear()
@@ -108,7 +127,7 @@ document.addEventListener('click',e=>{
   if(e.target===dialog&&e.target.closest('dialog')){ const b=dialog.getBoundingClientRect();if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom)dialog.close();return }
   if(a?.classList.contains('skip')){e.preventDefault();$('#content').focus();return}
   const tr=e.target.closest('[data-key]')
-  if(current&&a)rememberDetail()
+  if(current&&a)rememberDetail(a.matches('.hist-row')?a.hash:null)
   if(!current&&a){
     state.scroll=scrollRoot.scrollTop
     if(tr){
@@ -205,6 +224,6 @@ document.addEventListener('keydown',e=>{
   }
 })
 history.scrollRestoration='manual'
-document.addEventListener('scrollend',rememberDetail)
+document.addEventListener('scrollend',()=>rememberDetail())
 window.addEventListener('hashchange',()=>route())
 refresh()

@@ -27,7 +27,8 @@ function detail(r){
     'Do not resubmit or clear locks. Ask an operator to check the owning run and engine job and reconcile the outcome before continuing.')
   const target=r.folders.length||r.pipeline?r.target:''
   const summary=[r.repo+' '+sourceLabel(r),r.verb+(target?' · '+target+stackLabel(r):'')+' · '+runDate(r),
-    historical?'Historical check':'',r.finding,r.key!==r.id?'Folder: '+r.execution:'','Run: '+r.status,warning,warning?guidance:'',r.sha,r.id].filter(Boolean).join('\n')
+    historical?'Historical check':'',r.finding,r.key!==r.id?'Folder: '+r.execution:'','Run: '+r.status,
+    r.risk?warningLabel(r):'',r.expired?'Preview expired':'',warning,warning?guidance:'',r.sha,r.id].filter(Boolean).join('\n')
   $('#content').innerHTML=`<article class="frame detail">
    <div class="crumb"><a class="link" href="${url()}" id="back">${ico('arrow-left',16)}Back to ${isDrift()?'Drift':'Runs'}</a>
     <span class="runid">Run ID <code title="${r.id}">${r.id.slice(0,8)}…${r.id.slice(-6)}</code>${copy(r.id,'run ID')}</span></div>
@@ -110,6 +111,8 @@ function evidence(r){
   }).join('')}${r.complete?'<p class="explanation">Native totals can include stack and provider operations. Replacement phases can describe the same resource. Public types are grouped.</p>':''}</div>`
 }
 function openHelp(showShortcuts=false){
+  const opener=document.activeElement
+  if(loading)dialog.addEventListener('close',()=>restoreFocus(opener),{once:true})
   dialog.innerHTML=`<div class="sectionhead"><h2 id="dialogTitle">GitHub PR guide</h2>${action('close','x','Close','iconbtn')}</div>
   <div class="help">
     <p>Use a separate comment on the open GitHub pull request for each step. Check the commit and target before requesting any work.</p>
@@ -123,9 +126,11 @@ function openHelp(showShortcuts=false){
   </div>`
   dialog.showModal()
   dialog.scrollTop=0
+  const summary=dialog.querySelector('summary')
+  const reveal=()=>summary.scrollIntoView({block:'start'})
   if(showShortcuts){
-    const summary=dialog.querySelector('summary')
     summary.focus()
-    summary.scrollIntoView({block:'start'})
+    reveal()
   }
+  summary.parentElement.ontoggle=e=>{if(e.target.open)reveal()}
 }
