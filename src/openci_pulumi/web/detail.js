@@ -109,13 +109,23 @@ function evidence(r){
       ${f.managed!=null?fact('Managed resources',f.managed):''}</dl>`
   }).join('')}${r.complete?'<p class="explanation">Native totals can include stack and provider operations. Replacement phases can describe the same resource. Public types are grouped.</p>':''}</div>`
 }
-function openHelp(which){
-  const keys=which==='keys'
-  const body=keys?`<dl class="record keyslist">${[['Search','/'],['Move between runs','↑ ↓'],['Open focused item','Enter'],['Return to list or dismiss','Esc'],['Keyboard shortcuts','?']].map(([label,key])=>fact(label,`<kbd>${key}</kbd>`)).join('')}</dl>`:
-    `<p>Use a separate comment on the open GitHub pull request for each step. Check the commit and target before requesting any work.</p>
+function openHelp(showShortcuts=false){
+  dialog.innerHTML=`<div class="sectionhead"><h2 id="dialogTitle">GitHub PR guide</h2>${action('close','x','Close','iconbtn')}</div>
+  <div class="help">
+    <p>Use a separate comment on the open GitHub pull request for each step. Check the commit and target before requesting any work.</p>
     <h3>Inspect the target</h3><code class="snippet">pulumi plan &lt;folder&gt;</code><code class="snippet">pulumi drift &lt;folder&gt;</code>
     <p>Preview runs Python. Drift compares recorded state with AWS. A failed check leaves drift unknown.</p>
-    <h3>Changes stay on GitHub</h3><p>Review a fresh preview and obtain required approvals. Apply and destroy each require an intent and separate confirmation within ten minutes. Destroy needs a destroy preview. The console cannot authorize or execute changes.</p>`
-  dialog.innerHTML=`<div class="sectionhead"><h2 id="dialogTitle">${keys?'Keyboard shortcuts':'GitHub PR guide'}</h2>${action('close','x','Close','iconbtn')}</div><div class="help">${body}</div>`
+    <h3>Changes stay on GitHub</h3><p>Review a fresh preview and obtain required approvals. Apply and destroy each require an intent and separate confirmation within ten minutes. Destroy needs a destroy preview. The console cannot authorize or execute changes.</p>
+    <details ${showShortcuts?'open':''}>
+      <summary>Keyboard shortcuts${ico('chevron-down')}</summary>
+      <dl class="record keyslist">${[['Search','/'],['Move between runs','↑ ↓'],['Open focused item','Enter'],['Return to list or dismiss','Esc'],['Keyboard shortcuts','?']].map(([label,key])=>fact(label,`<kbd>${key}</kbd>`)).join('')}</dl>
+    </details>
+  </div>`
   dialog.showModal()
+  dialog.scrollTop=0
+  if(showShortcuts){
+    const summary=dialog.querySelector('summary')
+    summary.focus()
+    summary.scrollIntoView({block:'start'})
+  }
 }

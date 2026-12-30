@@ -167,7 +167,7 @@ document.addEventListener('click',e=>{
   }
   if(d.act==='clear')clearAll()
   if(d.act==='close')dialog.close()
-  if(['keys','guide'].includes(d.act))openHelp(d.act)
+  if(d.act==='guide')openHelp()
   if(d.pane){showPane(d.pane);rememberDetail()}
 })
 document.addEventListener('focusin',e=>{
@@ -194,7 +194,7 @@ document.addEventListener('keydown',e=>{
     e.target.blur();return
   }
   if(e.target.matches('input,select,textarea'))return
-  if(key==='?'){e.preventDefault();openHelp('keys');return}
+  if(key==='?'){e.preventDefault();openHelp(true);return}
   if(key==='/'&&$('#search')){e.preventDefault();$('#search').focus();$('#search').select();return}
   if(key==='ArrowDown'||key==='ArrowUp'){
     const links=[...document.querySelectorAll('.open:not([hidden] *)')]
