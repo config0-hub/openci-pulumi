@@ -6,6 +6,7 @@ const fs=require('node:fs')
 const base=process.argv[2], captures=process.env.OPENCI_CAPTURES
 
 const accepted=process.argv[3]==='transitions'?fs.readFileSync(0,'utf8'):null
+const beforeDrift=!process.argv[3]?fs.readFileSync(0,'utf8'):null
 
 async function check(browser,mobile){
   const page=await browser.newPage({viewport:mobile?{width:390,height:844}:{width:1440,height:960},hasTouch:mobile,isMobile:mobile})
@@ -400,6 +401,30 @@ async function check(browser,mobile){
   await click('[data-act=clear]')
   await click('[data-layout=map]')
   await shot('light-map')
+
+  // Back restores a visible link before the new drift check shifts history down.
+  await page.route(base+'api/runs',route=>route.fulfill({contentType:'application/json',body:beforeDrift}),{times:1})
+  await page.reload()
+  await click('nav a[href$=drift]')
+  await click('tbody tr:has-text("examples/messages") .open')
+  await click('[data-pane=history]')
+  const older=loc('a.hist-row').last()
+  await older.focus()
+  await older.evaluate(a=>a.scrollIntoView({block:'end'}))
+  await page.keyboard.press('Enter')
+  await loc('.evidence').waitFor()
+  const selected=page.url()
+  const link=loc('a.hist-row[href="'+new URL(selected).hash+'"]')
+  await duringRefresh(async()=>{
+    await page.goBack()
+    await loc('.history').waitFor()
+    assert(await link.evaluate(focusedInView))
+  })
+  await loc('.newer-link:has-text("Latest drift check")').waitFor()
+  assert(await link.evaluate(focusedInView))
+  await page.keyboard.press('Enter')
+  await loc('.evidence').waitFor()
+  assert.equal(page.url(),selected)
   assert.deepEqual(errors,[])
   await page.close()
 }

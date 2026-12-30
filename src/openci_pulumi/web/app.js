@@ -59,6 +59,7 @@ function restoreFocus(el){
     key?$(`[${key}="${CSS.escape(el.getAttribute(key))}"]`):
     el.href&&[...document.links].find(a=>a.href===el.href&&a.className===el.className)
   control?.focus({preventScroll:true})
+  if(control?.matches('a.hist-row')&&control===document.activeElement)revealRow(control)
 }
 async function refresh(){
   if(loading)return

@@ -193,6 +193,7 @@ def test_browser(console, host, monkeypatch):
     host.db.put(clean)
     host.row.update(changes={"same": 1}, outcome="clean", drift_detected=False)
     host.db.put(host.row)
+    before_drift = get(console).text
     host.now += 1
     host.fail.add(IDENTITY)
     host.run("pulumi drift " + FOLDER, "failed")
@@ -205,7 +206,9 @@ def test_browser(console, host, monkeypatch):
         changes={"delete": 1}, review=[dict(op="delete", type="aws:sqs/queue:Queue", count=1)]
     )
     host.db.put(host.row)
-    subprocess.run(["node", "tests/console.cjs", console], check=True, timeout=90)
+    subprocess.run(
+        ["node", "tests/console.cjs", console], input=before_drift, text=True, check=True, timeout=90
+    )
 
 
 def submit_change(host, action):
