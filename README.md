@@ -224,3 +224,8 @@ operator reconciliation before proceeding. Keep the checkpoint intact.
   another queue or initialize another stack.
 * **Stack not found.** Check the backend prefix, project, stack and credentials
   against the original job. Reserve `init` for a genuinely new stack.
+
+## License
+
+openci-pulumi is licensed under the [GNU Affero General Public License v3.0 only](LICENSE).
+Bundled fonts and icons retain their own licenses in the [console assets](src/openci_pulumi/web/).
