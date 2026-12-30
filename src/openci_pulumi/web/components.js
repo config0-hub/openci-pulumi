@@ -6,7 +6,7 @@ const brand='<div class="brand">'+$('#bird').innerHTML+'OpenCI</div>'
 const rowIcon=r=>`<span class="type-icon ${r.drift?'dr':'pl'}">${ico(r.drift?'radar':'file-diff',19)}</span>`
 const direction={Completed:'done',Failed:'bad','In progress':'busy',Unknown:'neutral',Clean:'ok',Drifted:'warn'}
 const stackLabel=r=>r.stack?' · Stack '+esc(r.stack):''
-const warningLabel=r=>r.uncertain?'Uncertain':r.risk?(r.changes.delete?r.changes.delete+' delete'+(r.changes.delete>1?'s':''):'Replacement'):r.expired?'Expired':''
+const warningLabel=r=>r.uncertain?'Uncertain':r.risks[0]||(r.expired?'Expired':'')
 const runDate=r=>formatDay(r.time)+', '+clock(r.time).slice(0,5)+' UTC'
 const findingLabel=r=>r.finding||warningLabel(r)
 function finding(r){

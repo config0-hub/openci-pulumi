@@ -5,9 +5,11 @@ const initial=()=>({layout:'map',collapsed:new Set(),expanded:new Set(),query:''
 const dialog=$('dialog')
 const scrollRoot=document.scrollingElement
 function revealRow(link){
-  const bounds=link.closest('[data-key]').getBoundingClientRect()
+  const row=link.closest('[data-key]')
+  const bounds=(row||link).getBoundingClientRect()
   const bottom=scrollRoot.clientHeight
   const visibleTop=Math.max(0,$('#mast').getBoundingClientRect().bottom)
+  if(!row&&bounds.top>=visibleTop&&bounds.bottom<=bottom)return
   if(bounds.top<visibleTop+8)scrollRoot.scrollTop+=Math.floor(bounds.top-visibleTop-8)
   else if(bounds.bottom>bottom-8)scrollRoot.scrollTop+=Math.ceil(bounds.bottom-bottom+8)
 }
@@ -35,18 +37,18 @@ function route(refreshing=false){
     $('#content').innerHTML=`<div class="frame"><section class="panel empty" role="status"><h2>${error?'Registry unavailable':loading?'Reading registry…':'Run unavailable'}</h2><p>${esc(error)}</p>${id?`<a class="link" href="${url()}">Back to ${view}</a>`:''}</section></div>`
     return
   }
+  if(refreshing&&!current)state.scroll=scrollRoot.scrollTop
   if(current)detail(current)
   else list()
+  scrollRoot.scrollTop=current?history.state?.scroll||0:state.scroll
+  if(refreshing)return
   const remembered=!current&&state.last&&(
     (state.lastCheck&&$(`[data-check="${state.lastCheck}"]`))||$(`[data-id="${state.last}"]:not([hidden] *)`)
   )
-  scrollRoot.scrollTop=current?history.state?.scroll||0:state.scroll
-  if(!refreshing){
-    const link=current&&history.state?.link&&$(`a.hist-row[href="${history.state.link}"]`)
-    const destination=link||remembered||$('#content')
-    destination.focus({preventScroll:true})
-  }
-  if(remembered&&!dialog.open)revealRow(remembered)
+  const link=current&&history.state?.link&&$(`a.hist-row[href="${history.state.link}"]`)
+  const destination=link||remembered||$('#content')
+  destination.focus({preventScroll:true})
+  if(link||remembered)revealRow(destination)
 }
 // A refresh replaces the controls, including the one a modal would return to.
 function restoreFocus(el){
@@ -61,7 +63,6 @@ function restoreFocus(el){
 async function refresh(){
   if(loading)return
   if(current)rememberDetail()
-  else if(snapshot)state.scroll=scrollRoot.scrollTop
   loading=true
   error=''
   route(true)

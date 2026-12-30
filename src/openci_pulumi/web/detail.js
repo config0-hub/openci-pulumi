@@ -28,7 +28,7 @@ function detail(r){
   const target=r.folders.length||r.pipeline?r.target:''
   const summary=[r.repo+' '+sourceLabel(r),r.verb+(target?' · '+target+stackLabel(r):'')+' · '+runDate(r),
     historical?'Historical check':'',r.finding,r.key!==r.id?'Folder: '+r.execution:'','Run: '+r.status,
-    r.risk?warningLabel(r):'',r.expired?'Preview expired':'',warning,warning?guidance:'',r.sha,r.id].filter(Boolean).join('\n')
+    ...r.risks,r.expired?'Preview expired':'',warning,warning?guidance:'',r.sha,r.id].filter(Boolean).join('\n')
   $('#content').innerHTML=`<article class="frame detail">
    <div class="crumb"><a class="link" href="${url()}" id="back">${ico('arrow-left',16)}Back to ${isDrift()?'Drift':'Runs'}</a>
     <span class="runid">Run ID <code title="${r.id}">${r.id.slice(0,8)}…${r.id.slice(-6)}</code>${copy(r.id,'run ID')}</span></div>

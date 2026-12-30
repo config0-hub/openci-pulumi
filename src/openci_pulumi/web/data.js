@@ -28,10 +28,13 @@ function describe(run,folders,key){
     outcome==='succeeded'&&(!batch||run.drift===false)&&complete&&folders.every(f=>f.drift===false)?'Clean':'Unknown'
   const changes={}
   for(const f of folders)for(const [op,n] of Object.entries(f.changes||{}))changes[op]=(changes[op]||0)+n
-  const risk=plan&&Object.keys(changes).some(op=>changes[op]&&/delete|replace/.test(op))
+  const risks=[]
+  if(plan&&changes.delete)risks.push(changes.delete+' delete'+(changes.delete>1?'s':''))
+  if(plan&&Object.keys(changes).some(op=>changes[op]&&op.includes('replace')))risks.push('Replacement')
+  const risk=risks.length>0
   const expired=plan&&run.pr&&run.review_published&&snapshot>=run.created*1000+3600000
   const attention=failed||risk||expired||run.notification_failed||(drift&&finding!=='Clean')||(!running&&!complete&&!run.intent)
-  return {...run,key,folders,target,drift,plan,failed,running,finding,changes,risk,expired,attention,complete,
+  return {...run,key,folders,target,drift,plan,failed,running,finding,changes,risks,risk,expired,attention,complete,
     verb:verbs[run.action]+(run.intent?' request':''),execution:state,
     uncertain:folders.some(f=>f.uncertain),stack:single?.stack,
     time:run.created*1000,region:folders.find(f=>f.region)?.region,

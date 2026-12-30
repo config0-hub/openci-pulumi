@@ -166,10 +166,11 @@ def test_drift_evidence(host):
 def test_browser(console, host, monkeypatch):
     monkeypatch.setattr(transport, "time", workflow.time)
     host.now = -4500
-    expired = host.run("pulumi plan " + OTHER)
-    row = host.db.get(expired["pk"], folder_key(OTHER))
-    row.update(changes={"replace": 1})
-    host.db.put(row)
+    expired = host.run("pulumi plan pipeline demo")
+    for folder, op in [(FOLDER, "replace"), (OTHER, "delete")]:
+        row = host.db.get(expired["pk"], folder_key(folder))
+        row.update(changes={op: 1, "same": 1})
+        host.db.put(row)
     host.now = -1200
     for command in [
         "report pipeline demo",

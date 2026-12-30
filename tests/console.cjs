@@ -24,6 +24,10 @@ async function check(browser,mobile){
   }
   const loc=s=>page.locator(s)
   const click=s=>loc(s).first().click()
+  const focusedInView=el=>{
+    const box=el.getBoundingClientRect()
+    return el===document.activeElement&&box.top>=document.querySelector('#mast').getBoundingClientRect().bottom&&box.bottom<=innerHeight
+  }
   if(process.argv[3]==='moved'){
     const [advice,confirmation,...ordinary]=process.argv.slice(4)
     await page.goto(base)
@@ -98,8 +102,12 @@ async function check(browser,mobile){
     assert(await oldest.evaluate(a=>a===document.activeElement))
     await page.goForward()
     await loc('#pane .record').waitFor()
+    const viewport=page.viewportSize()
+    await page.setViewportSize({...viewport,height:360})
     await page.goBack()
     await loc('.history').waitFor()
+    assert(await previous.evaluate(focusedInView))
+    await page.setViewportSize(viewport)
     for(const pane of ['history','record']){
       if(pane==='record')await click('[data-pane=record]')
       await Promise.all([page.waitForResponse(r=>r.url()===base+'api/runs'),click('[data-act=refresh]')])
@@ -308,13 +316,20 @@ async function check(browser,mobile){
   await page.keyboard.press('Escape')
   await click('[data-layout=list]')
   await shot('list')
+  const search=loc('#search')
+  await search.fill('examples')
+  await loc('tbody .open').last().click()
+  await loc('.detail').waitFor()
+  await page.goBack()
+  await loc('tbody').waitFor()
+  await page.evaluate(()=>scrollTo(0,0))
   await duringRefresh(async()=>{
     await page.keyboard.press('/')
-    await page.keyboard.type('examxx')
+    await page.keyboard.type('exampl')
     await page.keyboard.press('Shift+ArrowLeft')
     await page.keyboard.press('Shift+ArrowLeft')
   })
-  const search=loc('#search')
+  assert(await search.evaluate(focusedInView))
   assert.deepEqual(await search.evaluate(el=>[
     el===document.activeElement,el.selectionStart,el.selectionEnd,el.selectionDirection
   ]),[true,4,6,'backward'])
@@ -334,14 +349,23 @@ async function check(browser,mobile){
   await page.keyboard.press('Escape')
   await click('[data-group=risk]')
   assert.equal(await loc('tbody tr').count(),2)
-  for(const [index,label] of ['1 delete','Replacement'].entries()){
-    await loc('tbody .open').nth(index).click()
+  const warnings=async()=>{
     const copy=await loc('.next button').getAttribute('data-copy')
-    assert(copy.includes(label))
-    assert.equal(copy.includes('Preview expired'),index===1)
-    await page.goBack()
-    await loc('tbody').waitFor()
+    return copy.split('\n').filter(line=>/delete|Replacement|expired/i.test(line))
   }
+  await click('tbody .open')
+  assert.deepEqual(await warnings(),['1 delete'])
+  await page.goBack()
+  await loc('tbody .open').last().click()
+  assert.deepEqual(await warnings(),['1 delete','Replacement','Preview expired'])
+  for(const [index,label] of ['Replacement','1 delete'].entries()){
+    await loc('.summary a').nth(index).click()
+    await loc('.detailtitle h1:has-text("examples/")').waitFor()
+    assert.deepEqual(await warnings(),[label,'Preview expired'])
+    await page.goBack()
+    await loc('.summary a').first().waitFor()
+  }
+  await page.goBack()
   await click('[data-act=clear]')
   await search.fill('plan demo')
   await click('tbody .open')
