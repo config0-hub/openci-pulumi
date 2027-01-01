@@ -604,10 +604,11 @@ Before you require a context in branch protection:
   of the base branch or of live resources does not turn a green status red.
 * If a later request for the same commit is refused, a published preview that is still the
   latest of its folder keeps its status.
-* If the refusal is **Target busy**, the status of the run that held the folder also stays, and so does
-  the one of the latest preview of that folder. This includes failed, incomplete and interrupted
-  previews, whichever run reports first. The refusal is reported only if those runs report no status.
-  The result of the refused run still says that it was skipped.
+* If the refusal is **Target busy**, the latest preview result of that commit and folder stays, whichever
+  run reports first and whatever holds the folder. This includes failed, incomplete and interrupted
+  previews. The refusal is reported only if there is no result yet, or if the latest preview of that
+  commit was stopped and could not report one. The result of the refused run still says that it was
+  skipped.
 * A preview releases its folders before it reports, so a later preview of the same commit can end
   first. The status of the preview that took the folder last stays, for each folder on its own. An
   older run that reports afterwards changes nothing, also if it was interrupted. If both report at

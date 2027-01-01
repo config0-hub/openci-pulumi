@@ -735,6 +735,46 @@ def test_busy_refusal_gives_way_to_an_incomplete_preview_before_it(host):
     assert "Target busy" in host.comments[-1] and "Target busy" not in str(host.statuses)
 
 
+@pytest.mark.parametrize("moment", ["result first", "refusal first"])
+@pytest.mark.parametrize("holder", ["destroy preview", "other commit"])
+@pytest.mark.parametrize("ending", ["engine", "incomplete", "success"])
+def test_busy_refusal_hides_no_result_behind_another_review(host, monkeypatch, ending, holder, moment):
+    """What holds the folder then says nothing of this commit, so its real result stays."""
+    run_id, sent = dispatch(
+        host, "pulumi plan " + ("pipeline demo" if ending == "incomplete" else FOLDER)
+    )
+    host.fail = {{"engine": IDENTITY, "incomplete": "pulumistate/settings"}.get(ending)}
+    for folder, request in sent:
+        host.engine(request)
+        host.step("poll", folder=folder)
+
+    def finish():
+        host.run_id = run_id
+        host.step("finish")
+
+    def refused():
+        event = host.hook("pulumi plan " + FOLDER)
+        if holder == "destroy preview":
+            start(host, "pulumi plan --destroy " + FOLDER)
+        else:
+            host.head = host.source_sha = "b" * 40
+            start(host, "pulumi plan " + FOLDER)
+            host.head = host.source_sha = SHA
+        host.run(event, "failed")
+
+    if moment == "result first":
+        finish()
+        refused()
+    else:
+        seen = during(host, monkeypatch, lambda path, method: method == "PATCH", refused)
+        finish()
+        assert seen
+    assert "Target busy" in "".join(host.comments)
+    assert states(host)[PLAN + FOLDER] == ("failure" if ending == "engine" else "success")
+    last = [entry for entry in host.statuses if entry["context"] == PLAN + FOLDER][-1]
+    assert "Target busy" not in last["description"] and last["sha"] == SHA
+
+
 def test_busy_refusal_reports_when_the_run_before_it_never_can(host):
     """Only the finalizer without GitHub access ends a stopped run, so no result can come from it."""
     host.run("pulumi plan " + FOLDER)

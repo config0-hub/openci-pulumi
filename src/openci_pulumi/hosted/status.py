@@ -113,15 +113,17 @@ def overtaken(saved, entry):
     return saved[key] > entry[key]
 
 
-def refusal(run, name):
+def refusal(db, run, name):
     """Place a busy refusal by what the registry showed then. By now others can have used the folder.
 
-    It gives way to the run that held the folder and to the one that previewed it last. Without that
-    record it replaces nothing.
+    It gives way to the run that held the folder and to the one that previewed it last. It replaces an
+    older status only if one of them was a preview of this commit, which can have died without a
+    report. What else holds a folder says nothing of this commit, so then it replaces nothing.
     """
     found = next((f for f in run.get("busy_folders", []) if f["name"] == name), {})
     before = sorted({found[key] for key in ("holder", "last_plan") if key in found})
-    return dict(order=found.get("order", 0), yields_to=before, identity=run["identities"][name])
+    order = found["order"] if any(same_review(run, db.get("run#" + other)) for other in before) else 0
+    return dict(order=order, yields_to=before, identity=run["identities"][name])
 
 
 def report(db, git, run, entry, end):
@@ -186,7 +188,7 @@ def publish(db, git, run, rows, reviewed, url=None):
                 # It never took the folder. Read the count first, so any later preview is above it.
                 entry.update(order=(db.get("stack#" + entry["identity"]) or {}).get("revision", 0))
                 if run.get("reason") == "Target busy":
-                    entry.update(refusal(run, name))
+                    entry.update(refusal(db, run, name))
                 if covered(db, run, entry["identity"]) or reported(db, run, name):
                     continue
             accepted = report(db, git, run, entry, end) and accepted
