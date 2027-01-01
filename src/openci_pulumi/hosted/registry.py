@@ -28,6 +28,14 @@ class Conflict(Exception):
     pass
 
 
+class Busy(Failure):
+    """Another run holds the target. It can release it before anyone can look the owner up again."""
+
+    def __init__(self, owner):
+        super().__init__("Target busy")
+        self.owner = owner
+
+
 def folder_key(name):
     return "folder#" + hashlib.sha256(name.encode()).hexdigest()
 
@@ -137,6 +145,20 @@ class Registry:
                 return False
             raise
 
+    def change(self, pk, edit):
+        """Apply an edit to the newest row, or nothing if it returns None. Two runs can end together."""
+        while True:
+            row = self.get(pk) or {"pk": pk, "sk": "meta"}
+            result = edit(row)
+            if result is None:
+                return None
+            row.update(expire_ttl=int(time.time()) + 90 * 86400)
+            try:
+                self.put(row)
+                return result
+            except Conflict:
+                continue
+
     def claim_reply(self, pk, sk):
         """Reserve one POST even if GitHub receives it but the response is lost."""
         row = {"pk": pk, "sk": sk, "reply_claimed": True}
@@ -211,7 +233,8 @@ class Registry:
     def lock(self, run, identity):
         pk = "stack#" + identity
         target = self.get(pk) or {"pk": pk, "sk": "meta"}
-        require("owner" not in target, "Target busy")
+        if "owner" in target:
+            raise Busy(target["owner"])
         target.update(owner=run["run_id"])
         try:
             self.put(target, lock_run=run)
@@ -221,7 +244,7 @@ class Registry:
             if reasons in (["None", "ConditionalCheckFailed"], ["None", "TransactionConflict"]):
                 owner = (self.get(pk) or {}).get("owner")
                 if owner != run["run_id"] and (owner or reasons[1] == "ConditionalCheckFailed"):
-                    raise Failure("Target busy") from None
+                    raise Busy(owner) from None
             raise
         return target
 

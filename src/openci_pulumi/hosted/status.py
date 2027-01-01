@@ -1,6 +1,8 @@
 """One GitHub commit status per previewed folder, on the exact reviewed commit.
 
 A status only reports. No gate reads it, and a token that cannot write it changes nothing else.
+It is sent after the run released its folders, so a later preview can overtake it. The order in which
+previews took a folder decides which status stays, not the order in which they end.
 """
 
 import hashlib
@@ -37,20 +39,33 @@ def short(text):
     return text[: DESCRIPTION_LIMIT - 1].rsplit(" ", 1)[0] + "…"
 
 
+def same_review(run, other):
+    """Tell whether another run reports to the same statuses as this one."""
+    return (
+        other
+        and other["run_id"] != run["run_id"]
+        and other.get("ingress_source") == "github"
+        and all(other.get(k) == run[k] for k in ("action", "commit_hash", "repo_name"))
+    )
+
+
 def covered(db, run, identity):
     """Tell whether another run speaks for this commit: a valid review, or a preview that still runs."""
     target = db.get("stack#" + identity) or {}
     for key in ("last_plan", "owner"):
         other = db.get("run#" + target[key]) if target.get(key) else None
-        if (
-            other
-            and other["run_id"] != run["run_id"]
-            and other.get("ingress_source") == "github"
-            and all(other.get(k) == run[k] for k in ("action", "commit_hash", "repo_name"))
-            and (other.get("review_published") is True or other["status"] == "running")
+        if same_review(run, other) and (
+            other.get("review_published") is True or other["status"] == "running"
         ):
             return True
     return False
+
+
+def reported(db, run, name):
+    """Tell whether the preview that held this folder at the refusal has ended and reports it itself."""
+    held = [f["holder"] for f in run.get("busy_folders", []) if f["name"] == name and "holder" in f]
+    other = db.get("run#" + held[0]) if held else None
+    return same_review(run, other) and other["status"] in ("succeeded", "failed")
 
 
 def verdict(run, name, row, reviewed):
@@ -83,6 +98,49 @@ def verdict(run, name, row, reviewed):
     return ("failure" if row["status"] == "failed" else "error"), f"Preview {text}"
 
 
+def overtaken(saved, entry):
+    """Tell whether the saved status belongs to a later preview than this one.
+
+    The revision of the lock row only grows. Another state target has its own row and count.
+    """
+    key = "order" if saved["identity"] == entry["identity"] else "created_at"
+    return saved[key] > entry[key]
+
+
+def report(db, git, run, entry, end):
+    """Post one status unless a later preview has one. Return False if GitHub did not take it.
+
+    Two runs can post at once, and GitHub keeps what arrives last. So save first. Whoever posted last
+    then reads the row again and corrects GitHub.
+    """
+    body = entry["body"]
+    names = ("trigger_id", "repo_name", "commit_hash")
+    key = "#".join(["status", *(run[name] for name in names), body["context"]])
+
+    def save(row):
+        if "body" in row and overtaken(row, entry):
+            return None
+        row.update(entry)
+        return True
+
+    if not db.change(key, save):
+        return True
+    while True:
+        accepted = True
+        try:
+            git.request(f"statuses/{run['commit_hash']}", body)
+        except (Failure, HTTPException, OSError, ValueError) as exc:
+            # Name the kind of error only. An answer or an address can hold private data.
+            logging.warning("No commit status for run %s: %s", run["run_id"], type(exc).__name__)
+            accepted = False
+        latest = db.get(key)["body"]
+        if latest == body:
+            return accepted
+        if time.monotonic() > end:
+            return False
+        body = latest
+
+
 def publish(db, git, run, rows, reviewed, url=None):
     """Report each selected folder. Return False if GitHub did not take every status.
 
@@ -98,20 +156,22 @@ def publish(db, git, run, rows, reviewed, url=None):
             continue
         if time.monotonic() > end:
             return False
-        try:
-            if name not in found and covered(db, run, target["identity"]):
-                continue
-        except (BotoCoreError, ClientError) as exc:
-            # Without this answer a red status could replace a valid green one.
-            logging.warning("No commit status for run %s: %s", run["run_id"], type(exc).__name__)
-            accepted = False
-            continue
         state, text = verdict(run, name, found.get(name), reviewed)
         body = dict(state=state, context=context(run["action"], name), description=short(text))
+        entry = dict(run_id=run["run_id"], created_at=run["created_at"], identity=target["identity"])
+        entry.update(body=body | ({"target_url": url} if url else {}))
         try:
-            git.request(f"statuses/{run['commit_hash']}", body | ({"target_url": url} if url else {}))
-        except (Failure, HTTPException, OSError, ValueError) as exc:
-            # Name the kind of error only. An answer or an address can hold private data.
+            if name in found:
+                entry.update(order=run.get("preview_order", {}).get(name, 0))
+                entry.update(identity=run["identities"][name])
+            else:
+                # It never took the folder. Read the count first, so any later preview is above it.
+                entry.update(order=(db.get("stack#" + entry["identity"]) or {}).get("revision", 0))
+                if covered(db, run, entry["identity"]) or reported(db, run, name):
+                    continue
+            accepted = report(db, git, run, entry, end) and accepted
+        except (BotoCoreError, ClientError) as exc:
+            # Without the registry a stale status could replace a later one.
             logging.warning("No commit status for run %s: %s", run["run_id"], type(exc).__name__)
             accepted = False
     return accepted

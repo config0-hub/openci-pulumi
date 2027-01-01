@@ -14,7 +14,7 @@ from . import advisory, comments, gates, notices, status, transport
 from .engine import ResourceRefused
 from .evidence import BINDING
 from .github import COMMENT_LIMIT, GitHub, Problems, Refusals, Unconfirmed, problems
-from .registry import Conflict, Registry, folder_key, registration
+from .registry import Busy, Conflict, Registry, folder_key, registration
 
 TERMINAL = ("succeeded", "failed", "infrastructure_error")
 
@@ -277,10 +277,12 @@ def follow_up(db, git, run, rows, shown, url, reviewed):
             db.put(run)
         except Exception:
             logging.warning("Could not record the missing commit status of run %s", run["run_id"])
-    if shown is None or run["action"] not in gates.PREVIEW.values():
+    if run["action"] not in gates.PREVIEW.values() or (shown is None and not run.get("skipped")):
         return
     try:
-        if run.get("reason") == "Target busy":
+        if run.get("skipped"):
+            notices.catch_up_unchanged(db, git, run)
+        elif run.get("reason") == "Target busy":
             notices.remember(db, run, shown)
             notices.catch_up(db, git, run)
         else:
@@ -349,20 +351,24 @@ def prepare(db, git, run):
         if run["action"] in (action, preview) and blocked:
             run.update(blocked_folders=blocked)
     db.put(run)
-    targets = []
+    targets = {}
     for name, identity in sorted(identities.items(), key=lambda item: item[1]):
         try:
-            targets.append(db.lock(run, identity))
-        except Failure:
+            targets[name] = db.lock(run, identity)
+        except Busy as exc:
             run.update(busy_folder=name, busy_run=busy_run(db, run, identity))
+            if run["action"] in gates.PREVIEW.values() and run["ingress_source"] == "github":
+                notices.reserve(db, run, exc.owner)
             if intent:
                 check_unused(db, run, intent)
             raise
     # Supersede earlier previews only once every target is held. A busy run changes none.
     if run["action"] in ("plan", "plan_destroy"):
-        for target in targets:
+        for target in targets.values():
             target.update(last_plan=run["run_id"])
             db.put(target)
+        # Only the owner of a lock changes its row, so its revision orders the previews of a folder.
+        run.update(preview_order={name: target["revision"] for name, target in targets.items()})
     wait = 0
     if run["action"] in gates.GRACE:
         folder, _, _, _ = check_mutation(db, git, run, intent, True, configs)
@@ -511,6 +517,7 @@ def publish_skip(db, git, run, text):
         notice.update(pushed_at=pushed, text=text, expire_ttl=int(time.time()) + 90 * 86400)
         # What this text shows. The removed_folders are those that a sent comment told.
         notice.update(commit_hash=run["commit_hash"], before=run.get("before"), shown_removed=gone)
+        notice.update(run_id=run["run_id"], created_at=run["created_at"])
         notice.pop("retired", None)
         if not fresh:
             notice.update(removed_folders=gone)
@@ -600,8 +607,11 @@ def finish(db, git, run, failure=None):
                 reviewed = not run.get("notification_failed")
                 reply = publish(db, git, run, text, intent)
                 shown, url = reply.get("id"), link(git, reply)
-            if preview and run["status"] == "succeeded" and not run.get("skipped"):
-                run["review_published"] = True
+            if preview and not run.get("skipped"):
+                if url:
+                    run["result_url"] = url
+                if run["status"] == "succeeded":
+                    run["review_published"] = True
         except (
             Failure,
             HTTPException,

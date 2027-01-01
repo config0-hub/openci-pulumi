@@ -1,17 +1,24 @@
 """Retire a skip notice once a preview of the same PR posted the result that it waits for.
 
-A notice that warns of a removed project stays as it is. Nothing here can change a run.
+A preview can post its result before the notice that waits for it exists. Then the run that posts the
+notice looks for that result. A notice that warns of a removed project stays as it is. Nothing here
+can change a run.
 """
 
 import logging
 import time
 from http.client import HTTPException
 
+from botocore.exceptions import BotoCoreError, ClientError
+
 from ..results import Failure
 from . import comments
-from .registry import Conflict, folder_key
+from .registry import folder_key
 
 KEPT = 50
+RESERVED = (
+    10  # Runs between their refusal and their notice. A crashed one stays until others push it out.
+)
 TRIES = 5  # Each later preview tries a refused edit once more. A deleted comment never answers.
 SECONDS = 60  # Stop early if GitHub is slow. The rest waits for the next preview.
 
@@ -24,49 +31,83 @@ def busy_key(run):
     return "busy#" + skip_key(run).partition("#")[2]
 
 
-def change(db, key, edit):
-    """Apply an edit to the newest row, or nothing if it returns None. Two runs can end together."""
-    while True:
-        row = db.get(key) or {"pk": key, "sk": "meta"}
-        result = edit(row)
-        if result is None:
-            return None
-        row.update(expire_ttl=int(time.time()) + 90 * 86400)
-        try:
-            db.put(row)
-            return result
-        except Conflict:
-            continue
+def reserve(db, run, owner):
+    """Save at the refusal what the coming notice waits for, so no result before it gets lost.
+
+    Several runs can hold the selected folders. The owner held the one that refused this run, even if
+    it has released that folder since.
+    """
+    folders = []
+    try:
+        for name in run["selection"]:
+            target = db.get("stack#" + run["identities"][name]) or {}
+            held = owner if name == run["busy_folder"] else target.get("owner")
+            folder = {"name": name, "order": target.get("revision", 0)}
+            if held and held != run["run_id"]:
+                folder.update(holder=held)
+            if "last_plan" in target:
+                folder.update(last_plan=target["last_plan"])
+            folders.append(folder)
+        run.update(busy_folders=folders)
+        if run.get("removed_folders"):
+            return
+
+        def add(row):
+            row["reserved"] = [*row.get("reserved", []), waiting(run)][-RESERVED:]
+            return True
+
+        db.change(busy_key(run), add)
+    except (BotoCoreError, ClientError):
+        logging.warning("Could not reserve the notice of run %s", run["run_id"])
+
+
+def waiting(run):
+    """Describe a skipped preview and each folder that still has no result."""
+    entry = {k: run[k] for k in ("run_id", "action", "commit_hash", "created_at")}
+    if run.get("pipeline"):
+        entry.update(pipeline=run["pipeline"])
+    known = run.get("busy_folders") or [{"name": name} for name in run["selection"]]
+    entry.update(folders=[{k: v for k, v in f.items() if k != "last_plan"} for f in known])
+    return entry
 
 
 def remember(db, run, number):
-    """Save which folders a preview left out because a target was busy, and which run held it."""
+    """Save the comment of the notice, with the results that were posted since the refusal."""
     if run.get("removed_folders"):
         return
-    entry = {k: run[k] for k in ("run_id", "action", "commit_hash", "created_at", "status")}
-    entry.update(comment_id=number, folders=run["selection"], missing=run["selection"])
-    entry.update(holder=(run.get("busy_run") or {}).get("run_id"))
 
     def add(row):
+        reserved = row.get("reserved", [])
+        entry = next((e for e in reserved if e["run_id"] == run["run_id"]), None) or waiting(run)
+        entry.update(comment_id=number, status=run["status"])
+        row["reserved"] = [e for e in reserved if e["run_id"] != run["run_id"]]
         row["notices"] = [*row.get("notices", []), entry][-KEPT:]
         return True
 
-    change(db, busy_key(run), add)
+    db.change(busy_key(run), add)
 
 
 def catch_up(db, git, run):
-    """The holder can post its result before this run saved its notice. Then it found nothing."""
-    holder = (run.get("busy_run") or {}).get("run_id")
-    found = db.get("run#" + holder) if holder else None
-    same = ("action", "commit_hash", "notification_target")
-    if (
-        found
-        and all(found.get(key) == run[key] for key in same)
-        and found["status"] in ("succeeded", "failed")
-        and not found.get("notification_failed")
-    ):
-        rows = [db.get(found["pk"], folder_key(name)) for name in found.get("jobs", [])]
-        retire_busy(db, git, found, previewed(rows), None)
+    """Look once for results that were posted before this run reserved its notice."""
+    if run.get("removed_folders"):
+        return
+    found = {}
+    for folder in run.get("busy_folders", []):
+        for run_id in {folder.get("holder"), folder.get("last_plan")} - {None}:
+            found.setdefault(run_id, []).append(folder["name"])
+    results = []
+    for run_id, names in sorted(found.items()):
+        other = db.get("run#" + run_id)
+        same = ("trigger_id", "repo_name", "notification_target", "action")
+        if (
+            other
+            and all(other.get(key) == run[key] for key in same)
+            and other["status"] in ("succeeded", "failed")
+            and not other.get("notification_failed")
+        ):
+            rows = [db.get(other["pk"], folder_key(name)) for name in names]
+            results.append((other, previewed(rows), other.get("result_url")))
+    retire_busy(db, git, busy_key(run), results, only=run["run_id"])
 
 
 def previewed(rows):
@@ -81,15 +122,39 @@ def previewed(rows):
     }
 
 
-def answers(run, entry):
-    """Tell whether this result is what the notice waits for.
+def answers(run, entry, folder):
+    """Tell whether this result is what the notice waits for in one folder.
 
-    That is any later preview, or the run that held the folder if it read the same commit.
+    That is any later preview, or the run that held this folder if it read the same commit. A preview
+    is later if it was requested later, or if it took the folder after the refusal.
     """
-    return entry["action"] == run["action"] and (
+    taken = run.get("preview_order", {}).get(folder["name"], 0)
+    return (
         entry["created_at"] < run["created_at"]
-        or (entry.get("holder") == run["run_id"] and entry["commit_hash"] == run["commit_hash"])
+        or ("order" in folder and taken > folder["order"])
+        or (folder.get("holder") == run["run_id"] and entry["commit_hash"] == run["commit_hash"])
     )
+
+
+def mark(entry, run, ran, url):
+    """Save this result for each folder that waits for it. Return whether there was one."""
+    if entry["action"] != run["action"]:
+        return False
+    fits = [f for f in entry["folders"] if f["name"] in ran and answers(run, entry, f)]
+    if all("result" in folder for folder in fits):
+        return False
+    for folder in fits:
+        # One preview of every folder says more than the single results before it.
+        if "result" in folder and len(fits) < len(entry["folders"]):
+            continue
+        result = {"run_id": run["run_id"], "held": folder.get("holder") == run["run_id"]}
+        if entry.get("pipeline"):
+            result.update(pipeline=run.get("pipeline") == entry["pipeline"])
+        if url:
+            result.update(url=url)
+        folder.update(result=result)
+        folder.pop("holder", None)
+    return True
 
 
 def retire(db, git, run, rows, url):
@@ -97,39 +162,54 @@ def retire(db, git, run, rows, url):
     ran = previewed(rows)
     if not ran:
         return
-    retire_busy(db, git, run, ran, url)
+    retire_busy(db, git, busy_key(run), [(run, ran, url)])
     if run["action"] == "plan":
-        retire_unchanged(db, git, run, url)
+        retire_unchanged(db, git, skip_key(run), latest(run, url))
 
 
-def retire_busy(db, git, run, ran, url):
-    """Replace each notice whose folders all have a result. It stays saved until its edit succeeds."""
-    key = busy_key(run)
+def latest(run, url):
+    """What a notice that no project changed needs to know of a later preview."""
+    found = {k: run[k] for k in ("run_id", "commit_hash", "created_at")}
+    return found | ({"url": url} if url else {})
+
+
+def retire_busy(db, git, key, results, only=None):
+    """Replace each notice whose folders all have a result. It stays saved until its edit succeeds.
+
+    A run that only looks for its own notice names it. Then the others keep their tries.
+    """
 
     def settle(row):
         kept, ready, changed = [], [], False
+        for entry in [] if only else row.get("reserved", []):
+            for result in results:
+                changed = mark(entry, *result) or changed
         for entry in row.get("notices", []):
-            if ran & set(entry["missing"]) and answers(run, entry):
-                changed = True
-                entry["missing"] = [name for name in entry["missing"] if name not in ran]
-                if not entry["missing"]:
-                    entry.update(url=url, held=entry.get("holder") == run["run_id"])
-            if not entry["missing"]:
+            kept.append(entry)
+            if only and entry["run_id"] != only:
+                continue
+            for result in results:
+                changed = mark(entry, *result) or changed
+            if all("result" in folder for folder in entry["folders"]):
                 changed = True
                 entry["tries"] = entry.get("tries", 0) + 1
-                ready.append(entry)
                 if entry["tries"] > TRIES:
-                    ready.pop()
-                    continue
-            kept.append(entry)
+                    kept.pop()
+                else:
+                    ready.append(entry)
+        for run, _, url in [] if only else results:
+            # A notice that no project changed can still be on its way. Keep only the latest preview.
+            if run["action"] == "plan" and row.get("latest", run)["created_at"] <= run["created_at"]:
+                changed = True
+                row["latest"] = latest(run, url)
         row["notices"] = kept
         return ready if changed else None
 
     done, end = set(), time.monotonic() + SECONDS
-    for entry in change(db, key, settle) or []:
+    for entry in db.change(key, settle) or []:
         if time.monotonic() > end:
             break
-        if show(git, entry["comment_id"], comments.replaced(entry, entry["url"])):
+        if show(git, entry["comment_id"], comments.answered(entry)):
             done.add(entry["comment_id"])
 
     def drop(row):
@@ -137,7 +217,7 @@ def retire_busy(db, git, run, ran, url):
         return True
 
     if done:
-        change(db, key, drop)
+        db.change(key, drop)
 
 
 def show(git, number, text):
@@ -150,33 +230,45 @@ def show(git, number, text):
         return False
 
 
-def retire_unchanged(db, git, run, url):
+def catch_up_unchanged(db, git, run):
+    """A preview that was requested after this push can post its result before this run its notice."""
+    if run.get("removed_folders"):
+        return
+    found = (db.get(busy_key(run)) or {}).get("latest")
+    # No preview ends within the second of its request, so an equal time proves nothing here.
+    if found and found["created_at"] > run["created_at"]:
+        retire_unchanged(db, git, skip_key(run), found, only=run["run_id"])
+
+
+def retire_unchanged(db, git, key, found, only=None):
     """Do the same for the notice that no registered project changed."""
-    key = skip_key(run)
 
     def settle(row):
         if "comment_id" not in row or row.get("retired") or "text" not in row:
             return None
         if row.get("shown_removed", row.get("removed_folders")):
             return None
-        commit = run["commit_hash"]
+        if only and row.get("run_id") != only:
+            return None  # A later push owns the notice now.
+        if row.get("created_at", 0) > found["created_at"]:
+            return None  # This preview was requested before the push that the notice is about.
+        commit = found["commit_hash"]
         # A notice of another commit is older only if this run reviewed the live head.
         if row.get("commit_hash") != commit and git.live_head(key.rpartition("#")[2]) != commit:
             return None
-        entry = dict(run_id=run["run_id"], commit_hash=row.get("commit_hash", commit))
-        row.update(text=comments.replaced(entry, url))
+        row.update(text=comments.unchanged(row.get("commit_hash", commit), found.get("url")))
         return row["comment_id"], row["text"]
 
-    if not (saved := change(db, key, settle)):
+    if not (saved := db.change(key, settle)):
         return
     number, mine = saved
     text = mine
     if not show(git, number, text):
         return  # Not marked as done, so the next preview tries again.
     # A later push can write between the save and the edit. The row holds what must stay.
-    while (latest := db.get(key)["text"]) != text:
-        git.edit(number, latest)
-        text = latest
+    while (newest := db.get(key)["text"]) != text:
+        git.edit(number, newest)
+        text = newest
 
     def finish(row):
         if row.get("text") != mine:
@@ -184,4 +276,4 @@ def retire_unchanged(db, git, run, url):
         row.update(retired=True)
         return True
 
-    change(db, key, finish)
+    db.change(key, finish)

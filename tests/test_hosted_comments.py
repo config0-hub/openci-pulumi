@@ -506,6 +506,141 @@ def test_late_failure_keeps_the_status_of_a_valid_preview(host):
     assert states(host) == {PLAN + FOLDER: "success"} and len(host.statuses) == 1
 
 
+def during(host, monkeypatch, match, act, lost=False):
+    """Run other work while GitHub still handles one request of the present run."""
+    answer, seen = host.answer, []
+
+    def slow(path, body=None, method=None, limit=None):
+        if not seen and match(path, method):
+            seen.append(1)
+            current = host.run_id
+            act()
+            host.run_id = current
+            answer(path, body, method, limit)
+            if lost:
+                raise OSError("private-answer")
+        return answer(path, body, method, limit)
+
+    monkeypatch.setattr(host, "answer", slow)
+    return seen
+
+
+def dispatch(host, command):
+    """Accept a command and dispatch every folder. Return the run and its engine requests."""
+    host.run_id = host.accept(host.hook(command))["run_id"]
+    sent = []
+    for folder in host.step("prepare")["folders"]:
+        assert host.step("submit", folder=folder)["pending"]
+        sent.append((folder, host.requests[-1]))
+    return host.run_id, sent
+
+
+def newer(host, outcome):
+    """Preview one folder again. It succeeds, or fails in the engine or before its job starts."""
+
+    def act():
+        host.now += 2
+        failing = host.fail
+        host.fail = {IDENTITY} if outcome == "engine" else set()
+        if outcome == "access":
+            host.run_id = host.accept(host.hook("pulumi plan " + FOLDER))["run_id"]
+            assert host.step("prepare")["folders"] == [FOLDER]
+            host.permission = "read"
+            assert not host.step("submit", folder=FOLDER)["pending"]
+            host.step("finish")
+            host.permission = "write"
+        else:
+            host.run("pulumi plan " + FOLDER, "succeeded" if outcome == "success" else "failed")
+        host.fail, act.result = failing, len(host.comments)
+
+    return act
+
+
+@pytest.mark.parametrize("moment", ["progress edit", "status", "lost status"])
+@pytest.mark.parametrize("outcome", ["engine", "access", "success"])
+def test_latest_preview_keeps_its_status(host, monkeypatch, outcome, moment):
+    run_id, sent = dispatch(host, "pulumi plan pipeline demo")
+    if outcome == "success":
+        host.fail.add(IDENTITY)
+    for folder, request in sent:
+        host.engine(request)
+        host.step("poll", folder=folder)
+
+    def match(path, method):
+        return method == "PATCH" if moment == "progress edit" else path.startswith("statuses/")
+
+    act = newer(host, outcome)
+    seen = during(host, monkeypatch, match, act, lost=moment == "lost status")
+    host.step("finish")
+    assert seen and host.db.get("stack#" + IDENTITY)["last_plan"] != run_id
+    assert "owner" not in host.db.get("stack#" + IDENTITY)
+    # The older run still reports the folder that nobody previewed again.
+    wanted = "success" if outcome == "success" else "failure"
+    assert states(host) == {PLAN + FOLDER: wanted, PLAN + OTHER: "success"}
+    last = [entry for entry in host.statuses if entry["context"] == PLAN + FOLDER][-1]
+    assert last["target_url"] == host.comment_url(act.result)
+
+
+@pytest.mark.parametrize("outcome", ["engine", "success"])
+def test_interrupted_preview_takes_no_status_from_a_later_one(host, monkeypatch, outcome):
+    run_id, sent = dispatch(host, "pulumi plan pipeline demo")
+    host.engine(sent[0][1])
+    host.step("poll", folder=FOLDER)
+    seen = during(host, monkeypatch, lambda path, method: method == "PATCH", newer(host, outcome))
+    host.step("abort")
+    wanted = "success" if outcome == "success" else "failure"
+    assert seen and states(host) == {PLAN + FOLDER: wanted, PLAN + OTHER: "error"}
+    # The uncertain folder keeps its lock, and the settled one was free before any post.
+    assert host.db.get("stack#pulumistate/settings")["owner"] == run_id
+    assert "owner" not in host.db.get("stack#" + IDENTITY)
+
+
+def test_other_reviews_of_a_folder_hide_no_status(host, monkeypatch):
+    def others():
+        host.now += 2
+        host.run("pulumi plan --destroy " + FOLDER)
+        host.head = host.source_sha = "b" * 40
+        host.run("pulumi plan " + FOLDER)
+
+    run_id, request = start(host, "pulumi plan " + FOLDER)
+    seen = during(host, monkeypatch, lambda path, method: method == "PATCH", others)
+    end(host, run_id, request)
+    found = [(s["sha"][0], s["context"].split("/")[1], s["state"]) for s in host.statuses]
+    assert seen and sorted(found) == [
+        ("a", "destroy-preview", "success"),
+        ("a", "preview", "success"),
+        ("b", "preview", "success"),
+    ]
+
+
+def test_moved_state_target_still_reports(host):
+    for _ in range(3):
+        host.run("pulumi plan " + FOLDER)
+    host.target["prefix"] = "moved"
+    host.fail.add("pulumistate/moved")
+    host.now += 2
+    host.run("pulumi plan " + FOLDER, "failed")
+    assert states(host) == {PLAN + FOLDER: "failure"}
+
+
+def test_busy_refusal_keeps_the_result_of_the_preview_that_held_the_folder(host, monkeypatch):
+    run_id, sent = dispatch(host, "pulumi plan pipeline demo")
+    host.fail.add("pulumistate/settings")
+    for folder, request in sent:
+        host.engine(request)
+        host.step("poll", folder=folder)
+
+    def finish():
+        host.run_id = run_id
+        host.step("finish")
+
+    posted = len(host.comments)
+    during(host, monkeypatch, lambda path, _: path == "issues/7/comments", finish)
+    host.run("pulumi plan " + FOLDER, "failed")
+    assert len(host.comments) > posted
+    assert states(host) == {PLAN + FOLDER: "success", PLAN + OTHER: "failure"}
+
+
 def test_missing_status_permission_blocks_nothing(host, monkeypatch):
     github_calls(host, monkeypatch, lambda path, method: path.startswith("statuses/"))
     plan = host.run("pulumi plan " + FOLDER)
@@ -814,8 +949,8 @@ def test_busy_notice_retires_once_every_folder_ran(host):
     host.fail.add("pulumistate/settings")
     host.run("pulumi plan " + OTHER, "failed")
     text = host.shown(notice)
-    assert "was skipped. A later preview has run" in text and "Skipped, not queued" not in text
-    assert f"[See its result]({host.comment_url(len(host.comments))})" in text
+    assert "was skipped. Each folder now has a result" in text and "Skipped, not queued" not in text
+    assert f"- `{OTHER}` [See its result]({host.comment_url(len(host.comments))})" in text
     assert "openci-pulumi **plan failed**" in text
 
 
@@ -949,3 +1084,179 @@ def test_refused_edit_of_the_unchanged_notice_is_tried_again(host, monkeypatch):
     host.run("pulumi plan " + FOLDER)
     assert "A later preview of this pull request has run" in host.shown(notice)
     assert host.db.get("skip#demo#my-org/infra#7")["retired"] is True
+
+
+def late(host, monkeypatch, act):
+    """Run other work after a notice was posted and before its run saved it."""
+    remember, saved = notices.remember, []
+
+    def slow(db, run, number):
+        if not saved:
+            saved.append(number)
+            current = host.run_id
+            act()
+            host.run_id = current
+        remember(db, run, number)
+
+    monkeypatch.setattr(notices, "remember", slow)
+    return saved
+
+
+@pytest.mark.parametrize("saved", [True, False])
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("command", ["pipeline demo", f"{FOLDER},{OTHER}"])
+def test_notice_waits_for_every_holder(host, monkeypatch, command, order, saved):
+    holders = [(*start(host, "pulumi plan " + name), name) for name in (FOLDER, OTHER)]
+    host.now += 2
+    shown = []
+
+    def finish():
+        for run_id, request, name in holders[::order]:
+            end(host, run_id, request, name)
+            shown.append(host.shown(3))
+
+    if saved:
+        host.run("pulumi plan " + command, "failed")
+        finish()
+        # One result says nothing of the other folder.
+        assert shown[0] == host.comments[2]
+    else:
+        late(host, monkeypatch, finish)
+        host.run("pulumi plan " + command, "failed")
+    text = host.shown(3)
+    assert states(host) == {PLAN + FOLDER: "success", PLAN + OTHER: "success"}
+    assert "was skipped. Each folder now has a result from another preview" in text
+    assert "Target busy" not in text and "holds" not in text and "later preview" not in text
+    results = {name: n for name in (FOLDER, OTHER) for n in (4, 5) if name in host.comments[n - 1]}
+    assert all(
+        f"- `{name}` [See its result]({host.comment_url(results[name])})" in text for name in results
+    )
+    advice = "**Next:** If you still need the pipeline, comment `pulumi plan pipeline demo`."
+    assert (advice in text) is (command == "pipeline demo")
+    assert ("The pipeline itself was not previewed" in text) is (command == "pipeline demo")
+    if command == "pipeline demo":
+        host.run("pulumi apply pipeline demo step 1", "failed")
+        assert "No current PR plan" in host.comments[-1]
+
+
+def test_later_pipeline_preview_answers_the_whole_notice(host):
+    notice = skip_busy(host, "pulumi plan pipeline demo")
+    host.run("pulumi plan " + FOLDER)
+    host.now += 2
+    host.run("pulumi plan pipeline demo")
+    text = host.shown(notice)
+    assert "pipeline `demo`" in text and "was skipped. A later preview has run." in text
+    assert text.count("See its result") == 1 and "**Next:**" not in text
+    assert host.comment_url(len(host.comments)) in text
+
+
+@pytest.mark.parametrize("after", ["nothing", "destroy preview", "push"])
+def test_late_notice_finds_a_preview_that_came_after_its_holder(host, monkeypatch, after):
+    owner, request = start(host, "pulumi report " + FOLDER)
+
+    def act():
+        end(host, owner, request)
+        if after == "push":
+            host.head = host.source_sha = "b" * 40
+        # No later second is needed. It took the folder after the refusal.
+        host.run("pulumi plan " + FOLDER)
+        act.result = len(host.comments)
+        if after == "destroy preview":
+            host.run("pulumi plan --destroy " + FOLDER)
+
+    saved = late(host, monkeypatch, act)
+    host.run("pulumi plan " + FOLDER, "failed")
+    text = host.shown(saved[0])
+    assert f"A later preview has run. [See its result]({host.comment_url(act.result)})" in text
+
+
+@pytest.mark.parametrize("case", ["finished before", "destroy preview", "drift"])
+def test_late_notice_is_not_answered_by_something_else(host, monkeypatch, case):
+    if case == "finished before":
+        host.run("pulumi plan " + FOLDER)
+    owner, request = start(host, "pulumi report " + FOLDER)
+
+    def act():
+        end(host, owner, request)
+        if case != "finished before":
+            host.now += 2
+            host.run(f"pulumi {'drift' if case == 'drift' else 'plan --destroy'} {FOLDER}")
+
+    saved = late(host, monkeypatch, act)
+    host.run("pulumi plan " + FOLDER, "failed")
+    assert host.shown(saved[0]) == host.comments[saved[0] - 1]
+    host.now += 2
+    host.run("pulumi plan " + FOLDER)
+    assert "A later preview has run" in host.shown(saved[0])
+
+
+def test_slow_request_finds_a_later_preview_that_ended_before_its_refusal(host):
+    late_run = host.accept(host.hook("pulumi plan " + FOLDER))["run_id"]
+    host.now += 2
+    host.run("pulumi plan " + FOLDER)
+    result = len(host.comments)
+    start(host, "pulumi report " + FOLDER)
+    host.run_id = late_run
+    assert host.step("prepare")["folders"] == []
+    text = host.shown()
+    assert f"A later preview has run. [See its result]({host.comment_url(result)})" in text
+
+
+def test_older_finish_answers_no_later_request(host, monkeypatch):
+    first, request = start(host, "pulumi plan " + FOLDER)
+    shown = []
+
+    def act():
+        # The first run has posted and released the folder. Only its progress edit is slow.
+        owner, held = start(host, "pulumi report " + FOLDER)
+        host.run("pulumi plan " + FOLDER, "failed")
+        shown.append(len(host.comments))
+        end(host, owner, held)
+
+    during(host, monkeypatch, lambda path, method: method == "PATCH", act)
+    end(host, first, request)
+    assert "not started" in head(host.shown(shown[0]))
+
+
+@pytest.mark.parametrize("case", ["later", "later push", "before", "removal", "destroy preview"])
+def test_late_unchanged_notice_finds_only_a_later_preview(host, case):
+    host.settings["auto_plan"] = True
+    name, state = ("README.md", "modified") if case != "removal" else (OTHER + "/Pulumi.yaml", "removed")
+    host.files = [dict(filename=name, status=state)]
+    if case == "before":
+        host.run("pulumi plan " + FOLDER)
+        host.now += 2
+    host.run_id = skipped = host.accept(host.push())["run_id"]
+    assert host.step("prepare")["folders"] == []
+    if case != "before":
+        host.now += 2
+        if case == "later push":
+            host.head = host.source_sha = "b" * 40
+        host.run(f"pulumi plan {'--destroy ' if case == 'destroy preview' else ''}{FOLDER}")
+    result = len(host.comments)
+    host.run_id = skipped
+    host.step("finish")
+    text = host.shown(result + 1)
+    if case in ("later", "later push"):
+        assert "changed no registered project. A later preview of this pull request has run" in text
+        assert f"[See its result]({host.comment_url(result)})" in text
+    else:
+        assert text == host.comments[result]
+        assert ("1 registered project removed" in text) is (case == "removal")
+
+
+def test_unchanged_notice_of_a_later_push_is_left_alone(host):
+    host.settings["auto_plan"] = True
+    host.files = [dict(filename="README.md", status="modified")]
+    host.run_id = first = host.accept(host.push())["run_id"]
+    host.step("prepare")
+    host.now += 2
+    host.run("pulumi plan " + FOLDER)
+    host.now += 2
+    host.head, host.pushed = "b" * 40, "2026-12-01T10:05:00Z"
+    host.run(host.push())
+    notice = len(host.comments)
+    host.run_id = first
+    host.step("finish")
+    assert len(host.comments) == notice and "`bbbbbbb`" in host.shown(notice)
+    assert "no registered project changed" in host.shown(notice)

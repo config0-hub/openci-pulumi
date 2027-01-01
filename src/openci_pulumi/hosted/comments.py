@@ -964,22 +964,43 @@ def settled(run, url, rows=(), settings=None, posted=True):
     return f"{text}\n\n{machine(run, f'{label} {result}')}"
 
 
-def replaced(entry, url):
-    """Replace a skip notice after a later preview posted its result."""
-    see = f" [See its result]({url})." if url else " See its result on this pull request."
-    commit = f"`{entry['commit_hash'][:7]}`"
-    if "folders" not in entry:
-        return (
-            f"⏭️ The push of {commit} changed no registered project. A later preview of this pull request "
-            f"has run.{see}"
-        )
-    names = ", ".join(f"`{name}`" for name in entry["folders"])
-    text = f"⏭️ The preview of {names} at {commit} was skipped. " + (
-        "The preview of the same commit that was running then has now ended."
-        if entry.get("held")
-        else "A later preview has run."
+def see_result(url):
+    return f"[See its result]({url})." if url else "See its result on this pull request."
+
+
+def unchanged(commit, url):
+    """Replace the notice that a push changed no project, after a later preview posted its result."""
+    return (
+        f"⏭️ The push of `{commit[:7]}` changed no registered project. A later preview of this pull "
+        f"request has run. {see_result(url)}"
     )
-    text += see
+
+
+def answered(entry):
+    """Replace a skip notice once every folder has a result. Never say that a skipped pipeline ran."""
+    results = {folder["name"]: folder["result"] for folder in entry["folders"]}
+    pipeline = entry.get("pipeline")
+    what = ", ".join(f"`{name}`" for name in results)
+    if pipeline:
+        what = f"pipeline `{pipeline}` ({what})"
+    text = f"⏭️ The preview of {what} at `{entry['commit_hash'][:7]}` was skipped. "
+    result = next(iter(results.values()))
+    separate = any(other["run_id"] != result["run_id"] for other in results.values())
+    if separate:
+        text += "Each folder now has a result from another preview.\n\n"
+        text += "\n".join(f"- `{name}` {see_result(r.get('url'))}" for name, r in results.items())
+    else:
+        text += (
+            "The preview of the same commit that was running then has now ended. "
+            if result.get("held")
+            else "A later preview has run. "
+        )
+        text += see_result(result.get("url"))
+    if pipeline and (separate or not result.get("pipeline")):
+        text += (
+            "\n\nThe pipeline itself was not previewed, so these results cannot authorize its steps."
+            f"\n\n**Next:** If you still need the pipeline, comment `{plan_command(entry['action'], entry)}`."
+        )
     return f"{text}\n\n{machine(entry, f'{entry["action"]} {entry["status"]}')}"
 
 

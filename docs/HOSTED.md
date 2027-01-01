@@ -530,11 +530,17 @@ Commit `aaaaaaa`. Requested by ci-service.
   confirm again and to check the other run.
 * A failure shows every recorded category with the next thing to check. Pulumi's own text
   can contain secrets, so it is not published, and the result says so.
-* When a later preview of every folder that a skipped preview left out has posted its result,
-  the old skip notice changes to a short note with a link. The preview that held the folder counts
-  too, if it has the same PR, action and commit. The notice that no registered
-  project changed does the same after any later preview. A notice about removed projects stays.
-  If GitHub refuses such an edit, the next preview of the PR tries it again. A notice about a busy
+* When every folder that a skipped preview left out has a later result, the old skip notice
+  changes to a short note with links. Several runs can hold the folders. Each one counts for the
+  folder it held, if it has the same PR, action and commit, in whatever order they end. A result that
+  was posted while the skip notice was still on its way counts too. An earlier preview that had ended
+  before the refusal does not.
+* If a whole pipeline was skipped and its folders were previewed in other runs, the note links each
+  result and says that the pipeline itself was not previewed. Its steps still need
+  `pulumi plan pipeline <name>`.
+* The notice that no registered project changed gets the same note after any later preview, also if
+  that preview ended first. A notice about removed projects stays.
+* If GitHub refuses such an edit, the next preview of the PR tries it again. A notice about a busy
   folder gets five tries in all. Other notices change anyway.
 * An apply or destroy result names who requested and who confirmed it. If the
   confirmation was rejected, for example because its token was used or expired, the result
@@ -592,6 +598,11 @@ Before you require a context in branch protection:
   of the base branch or of live resources does not turn a green status red.
 * If a later request for the same commit is refused, a published preview that is still the
   latest of its folder keeps its status.
+* A preview releases its folders before it reports, so a later preview of the same commit can end
+  first. The status of the preview that took the folder last stays, for each folder on its own. An
+  older run that reports afterwards changes nothing, also if it was interrupted. If both report at
+  once, the last one reads the registry again and corrects GitHub. Only a request that GitHub applies
+  after the controller stopped waiting for it can still show an older result.
 * An earlier result also stays if you preview the same commit again and that run is stopped or
   times out, because only the finalizer without GitHub access ends such a run. Until a new preview
   ends, a green status can then be older than the last request. Check the run in the registry or
@@ -694,6 +705,10 @@ Use consistent reads for the actual run and folder rows.
   dropping its locks. `same_confirmation` says that it came from the same token.
   `confirm_unused` is true only if the registry showed the token as unused at that moment and the
   run that held the folder is known and did not come from the same token.
+  `busy_folders` lists each selected folder of a skipped preview with its `holder` at that moment,
+  the `last_plan` and the `order`, which is the revision of its stack row. `preview_order` holds the
+  same count for each folder that a preview took, so a higher one is later. `result_url` links
+  the published result of a preview.
   `reasons` lists every problem that kept a folder from running, each starting with the folder.
   A confirmed run keeps the `request` with the comment ID and the public record of its confirmation.
   `commit_status_failed` says that at least one commit status was not reported.
@@ -707,9 +722,13 @@ Use consistent reads for the actual run and folder rows.
   holds the skip notice's comment ID, text, push time, commits and removed folders for 90 days.
   `shown_removed` belongs to the text, and `removed_folders` lists what a sent comment told.
   `retired` marks a notice that a later preview replaced. The
-  `busy#<trigger_id>#<repo>#<pr>/meta` row lists skipped previews and the folders that still
-  `missing` a result, also for 90 days. Each entry names the run that was the `holder`, and the
-  `tries` to edit a notice that has nothing missing any more.
+  `busy#<trigger_id>#<repo>#<pr>/meta` row lists skipped previews under `notices`, also for 90 days.
+  Each of their `folders` names the run that was the `holder` until it has a `result`. `tries` counts
+  the edits of a notice whose folders all have one. `reserved` lists skipped previews whose notice
+  is not saved yet, and `latest` names the latest plan that ended on the PR.
+* `status#<trigger_id>#<repo>#<commit>#<context>/meta` holds the latest commit status of one folder
+  for 90 days: its `body`, the `run_id` and the `order` of the preview that it came from. No gate reads
+  it.
 * API acceptance writes the key reservation and run metadata together. The
   original deterministic request key now holds `api_run_id`. Earlier runs at
   that key remain replayable until expiry. Use the returned run ID for lookups.
