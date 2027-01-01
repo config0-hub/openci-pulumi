@@ -10,11 +10,11 @@ import pytest
 import requests
 from botocore.exceptions import ClientError
 
-from openci_pulumi.console import snapshot
+from openci_pulumi.console import removed_view, snapshot, unmerged_view
 from openci_pulumi.hosted import transport, workflow
 from openci_pulumi.hosted.engine import FINALIZER_ERRORS
 from openci_pulumi.hosted.registry import folder_key
-from openci_pulumi.results import MARKER
+from openci_pulumi.results import MARKER, Failure
 from tests.hosted_harness import FOLDER, OTHER, IDENTITY, REGION
 
 
@@ -364,7 +364,9 @@ def busy_checkpoint(host, action, locked):
     return run["run_id"]
 
 
-@pytest.mark.parametrize("action,requested,locked", [("apply", FOLDER, OTHER), ("destroy", OTHER, FOLDER)])
+@pytest.mark.parametrize(
+    "action,requested,locked", [("apply", FOLDER, OTHER), ("destroy", OTHER, FOLDER)]
+)
 def test_busy_checkpoint(console, host, action, requested, locked):
     run_id = busy_checkpoint(host, action, locked)
     run = get(console).json()["runs"][0]
@@ -408,7 +410,7 @@ def test_head_moved_before_confirmation_check(console, host, action):
         host.step("prepare")
         assert "Head moved" in host.comments[-1]
     advice = "Check the previous run. Do not resubmit while its outcome is uncertain."
-    assert host.comments[-3].endswith(advice)
+    assert advice in host.comments[-3]
     data = get(console)
     assert token not in data.text
     views = {r["id"]: r for r in data.json()["runs"]}
@@ -440,3 +442,195 @@ def test_browser_history_and_confirmations(console, host):
     assert token not in get(console).text
     ids = [run["run_id"] for run in (duplicate, plan, request, destroy)]
     subprocess.run(["node", "tests/console.cjs", console, "history", *ids], check=True, timeout=90)
+
+
+def automatic(host, *names, status="modified"):
+    host.settings["auto_plan"] = True
+    host.files = [dict(filename=name, status=status) for name in names]
+    host.pushed = f"2026-12-01T10:{len(host.pushes):02}:00Z"
+    host.pushes.append(host.pushed)
+    return host.run(host.push())
+
+
+@pytest.fixture
+def result_runs(host):
+    """Real runs of every new result: automatic, skipped, older, unmerged, risky and drifted."""
+    host.pushes = []
+    host.now = -900
+    drift = host.run("pulumi drift pipeline demo")
+    host.now += 10
+    host.pulls[5] = dict(state="open", merged=False, user={"login": "sam"})
+    target = host.db.get("stack#" + IDENTITY)
+    target["last_apply"] = dict(
+        pr_number=5, repo_name="my-org/infra", applied_at=1796000000, complete=False
+    )
+    target["last_apply"]["earlier"] = [dict(target["last_apply"], pr_number=4, complete=True)]
+    host.pulls[4] = dict(host.pulls[5], state="closed")
+    host.db.put(target)
+    plan = automatic(host, FOLDER + "/__main__.py", OTHER + "/__main__.py")
+    row = host.db.get(plan["pk"], folder_key(FOLDER))
+    review = [dict(op="create", type=f"aws:sns/topic{n}:Topic{n}", count=1) for n in range(6)]
+    review += [dict(op="delete", type="aws:sqs/queue:Queue", count=2)]
+    review += [dict(op="replace", type="aws:sns/topic:Topic", count=1)]
+    row.update(changes={"create": 6, "delete": 2, "replace": 1, "same": 1}, review=review)
+    row.update(review_types=sorted({item["type"] for item in review}))
+    host.db.put(row)
+    host.now += 10
+    skipped = automatic(host, "README.md", OTHER + "/Pulumi.yaml", status="removed")
+    host.now += 10
+    host.fail.add("pulumistate/settings")
+    failed = host.run("pulumi plan pipeline demo", "failed")
+    host.fail.clear()
+    host.now += 10
+    clean = host.run("pulumi drift " + OTHER)
+    row = host.db.get(clean["pk"], folder_key(OTHER))
+    row.update(changes={"same": 1}, outcome="clean", drift_detected=False)
+    host.db.put(row)
+    clean["drift_detected"] = False
+    host.db.put(clean)
+    return dict(drift=drift, plan=plan, skipped=skipped, failed=failed, clean=clean)
+
+
+def test_result_fields(host, result_runs):
+    data = snapshot(host.db.table, "demo")
+    runs = {run["id"]: run for run in data["runs"]}
+    plan, skipped = (runs[result_runs[name]["run_id"]] for name in ("plan", "skipped"))
+    assert plan["automatic"] == "synchronize" and plan["pr"] == 7
+    earlier = plan["folders"][0]["unmerged_apply"]
+    (older,) = earlier.pop("earlier")
+    assert earlier.pop("checked_at") > 0
+    assert older["pr_number"] == 4 and older["state"] == "closed" and older["complete"] is True
+    assert earlier == dict(
+        pr_number=5, state="open", complete=False, applied_at=1796000000, author="sam"
+    )
+    assert "unmerged_apply" not in plan["folders"][1]
+    assert skipped["skipped"] is True and skipped["removed_folders"] == [OTHER]
+    assert skipped["folders"] == [] and skipped["removed_count"] == 1
+    assert "automatic" not in runs[result_runs["failed"]["run_id"]]
+
+
+@pytest.mark.parametrize("count", [20, 21, 45])
+def test_many_removed_projects_keep_every_run_readable(console, host, count):
+    before = host.run("pulumi drift " + FOLDER)
+    names = [f"examples/p{n:02}" for n in range(count)]
+    for name in names:
+        host.settings["targets"][name] = dict(host.target, prefix=name.split("/")[1])
+    host.pushes = []
+    host.now += 1
+    run = automatic(host, *(name + "/Pulumi.yaml" for name in names[:20]), status="removed")
+    # Rows from before the limit covered removals can hold more.
+    run["removed_folders"] = names
+    host.db.put(run)
+    host.now += 1
+    after = host.run("pulumi plan " + FOLDER)
+    response = get(console)
+    assert response.ok, response.text
+    runs = response.json()["runs"]
+    assert [r["id"] for r in runs] == [r["run_id"] for r in (after, run, before)]
+    assert runs[1]["removed_folders"] == names[:20] and runs[1]["removed_count"] == count
+    assert runs[1]["skipped"] and runs[0]["folders"][0]["outcome"] == "previewed"
+    if os.getenv("PLAYWRIGHT_PATH"):
+        subprocess.run(
+            ["node", "tests/console.cjs", console, "removed", run["run_id"], str(count)],
+            check=True,
+            timeout=90,
+        )
+
+
+@pytest.mark.parametrize(
+    "names", ["examples", [OTHER, OTHER], ["../private"], [OTHER] * 21, ["a"] * 20 + ["<b>"], [7]]
+)
+def test_invalid_removed_names_are_refused(names):
+    with pytest.raises(Failure):
+        removed_view(names)
+
+
+def test_rejected_confirmation_is_only_an_attempt(console, host):
+    host.settings["operators"].append("second-operator")
+    host.run("pulumi plan " + FOLDER)
+    request = host.run("pulumi apply " + FOLDER)
+    token = host.token()
+    good = host.run("pulumi apply confirm " + token)
+    replay = host.run(host.hook("pulumi apply confirm " + token, "second-operator"), "failed")
+    data = get(console)
+    assert token not in data.text
+    runs = {r["id"]: r for r in data.json()["runs"]}
+    assert "confirmed" not in runs[request["run_id"]]
+    assert runs[good["run_id"]]["confirmed"] is True
+    assert runs[good["run_id"]]["requested_by"] == "ci-service"
+    view = runs[replay["run_id"]]
+    assert view["confirmed"] is False and view["actor"] == "second-operator"
+    assert "requested_by" not in view
+    if os.getenv("PLAYWRIGHT_PATH"):
+        ids = [run["run_id"] for run in (request, good, replay)]
+        subprocess.run(
+            ["node", "tests/console.cjs", console, "people", *ids], check=True, timeout=90
+        )
+
+
+def test_unchanged_preview_keeps_the_unmerged_notice(host):
+    run = host.run("pulumi plan " + FOLDER)
+    row = host.db.get(run["pk"], folder_key(FOLDER))
+    earlier = dict(pr_number=5, state="open", complete=True, applied_at=1, checked_at=1)
+    row.update(changes={"same": 1}, review=[], unmerged_apply=earlier)
+    host.db.put(row)
+    assert snapshot(host.db.table, "demo")["runs"][0]["folders"][0]["unmerged_apply"] == earlier
+
+
+def test_interrupted_preview_shows_the_finished_sibling(host):
+    host.run_id = host.accept(host.hook("pulumi plan pipeline demo"))["run_id"]
+    host.step("prepare")
+    for name in (FOLDER, OTHER):
+        host.step("submit", folder=name)
+    host.engine(host.requests[0])
+    host.step("poll", folder=FOLDER)
+    host.step("abort")
+    good, unknown = snapshot(host.db.table, "demo")["runs"][0]["folders"]
+    assert good["outcome"] == "previewed" and "uncertain" not in good
+    assert unknown["uncertain"] is True and "outcome" not in unknown
+
+
+def test_requester_confirmer_and_newer_head(host):
+    host.run("pulumi plan " + FOLDER)
+    host.run("pulumi apply " + FOLDER)
+    run = host.run("pulumi apply confirm " + host.token())
+
+    def confirmed():
+        return next(r for r in snapshot(host.db.table, "demo")["runs"] if r["id"] == run["run_id"])
+
+    run.update(requested_by="<script>", newer_head="<script>", removed_folders=[OTHER], skipped=True)
+    host.db.put(run)
+    view = confirmed()
+    assert not {"requested_by", "newer_head", "removed_folders", "skipped"} & set(view)
+    run.update(requested_by="sam", newer_head="b" * 40)
+    host.db.put(run)
+    view = confirmed()
+    assert view["requested_by"] == "sam" and view["newer_head"] == "b" * 40
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(pr_number="5"),
+        dict(pr_number=0),
+        dict(pr_number=True),
+        dict(state="merged"),
+        dict(complete="no"),
+        dict(applied_at=-1),
+        dict(checked_at=None),
+    ],
+)
+def test_malformed_unmerged_apply_is_dropped(change):
+    found = dict(pr_number=5, state="open", complete=True, applied_at=1, checked_at=1)
+    assert unmerged_view(dict(found, title="private", author="<b>")) == found
+    assert unmerged_view(dict(found, **change)) is None
+    assert unmerged_view("private") is None
+    assert unmerged_view(dict(found, earlier=[dict(found, title="private"), dict(found, **change)])) == (
+        dict(found, earlier=[found])
+    )
+
+
+@pytest.mark.skipif(not os.getenv("PLAYWRIGHT_PATH"), reason="Optional Chrome interaction checks")
+def test_browser_results(console, result_runs):
+    ids = [result_runs[name]["run_id"] for name in ("drift", "plan", "skipped", "failed", "clean")]
+    subprocess.run(["node", "tests/console.cjs", console, "results", *ids], check=True, timeout=90)

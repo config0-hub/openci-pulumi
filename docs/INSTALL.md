@@ -65,9 +65,26 @@ fresh deployment for this check.
 
 Complete [hosted steps 5–6](HOSTED.md#prepare-the-demo) separately. Check
 target role trust against `ControllerRoleArn`, restrict API callers, and configure
-the GitHub issue comment webhook at `WebhookUrl` with JSON, TLS verification and
-the registered HMAC secret. Exercise reads before enabling changes. Verify does
+the GitHub webhook at `WebhookUrl` with **Issue comments** events, JSON, TLS
+verification and the registered HMAC secret. Exercise reads before enabling changes. Verify does
 not exercise the webhook, permissions, engine or targets. Replan after upgrades.
+
+### Upgrade to the current PR results
+
+The upgrade needs no change to parameters, roles, token or registration. Drain runs
+and replan as above. New PR results use the
+[outcome-first format](HOSTED.md#read-a-pr-result). If a script reads PR replies,
+check it first. The fenced confirmation JSON and the line
+`openci-pulumi **<action> <status>**` remain, and that line now sits under
+**Run details and files**. Progress replies are edited when a run ends.
+
+[Automatic previews](HOSTED.md#automatic-previews) stay off after an upgrade. To use
+them, set `"auto_plan": true` in the registration secret and add **Pull requests**
+events to the webhook. Do both only after `just verify` passes. An older controller
+ignores these events.
+
+Update the local console from the same checkout with `python -m pip install .` to see
+the new fields. It needs no new permission.
 
 ## Remove only this controller
 

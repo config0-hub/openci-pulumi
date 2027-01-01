@@ -81,6 +81,17 @@ Fault tests cover invalid signatures and callers, replay, fork and head
 changes, revoked gates or review, changed pipelines and programs, expired
 evidence, replaced state, interrupted grace, missing markers, partial reads,
 failed publication, lost terminal writes, ambiguous starts and lock ownership.
+Result tests drive the signed comment through to the PR reply. They cover outcomes,
+order, truncation, the size limit, rejected confirmations, failed siblings, busy
+targets, older commits, progress edits and the unmerged apply notice. Recovery tests
+cover applies that failed early, partly or without an answer, lost lock races and
+interrupted runs. Automatic preview tests sign `opened` and `synchronize` events
+and follow them through ingress, registry, the sealed job and the PR result. They
+cover the missing setting, forks, other senders, repeated and outdated deliveries, pushes within one second, a
+head that moves at each stage, renamed and removed projects, incomplete file lists
+and the unchanged gates. Chrome checks cover the console at desktop and phone size, by
+keyboard and in both themes. No live GitHub delivery has been tested for these events.
+
 The template tests inspect ingress authorization, Map concurrency, error
 handling and role separation. These tests don't emulate AWS IAM evaluation,
 API Gateway signature validation, real Step Functions scheduling or GitHub

@@ -176,7 +176,7 @@ def test_installed_pipeline(host, aws, monkeypatch):
     confirm("apply", 2, OTHER)
     assert ssm.get_parameter(Name="/openci-pulumi/settings")["Parameter"]["Value"] == "demo"
     h.run("pulumi report pipeline demo")
-    assert h.comments[-1].count("1 managed") == 2
+    assert h.comments[-1].count("1 managed in") == 2
     assert h.run("pulumi drift pipeline demo")["drift_detected"] is False
     denied.clear()
     sqs.tag_queue(QueueUrl=url, Tags={"Purpose": "manual"})

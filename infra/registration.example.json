@@ -19,6 +19,7 @@
     "execute": "arn:aws:iam::123456789012:role/pulumi-execute"
   },
   "enable_apply": false,
+  "auto_plan": false,
   "targets": {
     "examples/messages": {
       "project": "openci-messages",

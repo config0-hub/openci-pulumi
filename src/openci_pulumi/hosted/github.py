@@ -12,6 +12,8 @@ import yaml
 from ..results import Failure, require
 
 COMMENT_LIMIT = 60000
+FILE_LIMIT = 3000  # GitHub lists no more files of a pull request.
+FILE_PAGE = 50
 
 
 class ClosedPullRequest(Failure):
@@ -130,11 +132,12 @@ class GitHub:
         self.repo = settings["repo"]
         require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo), "Invalid registration")
 
-    def request(self, suffix, body=None):
+    def request(self, suffix, body=None, method=None, limit=2**20):
+        method = method or ("GET" if body is None else "POST")
         conn = HTTPSConnection("api.github.com", timeout=8)
         try:
             conn.request(
-                "GET" if body is None else "POST",
+                method,
                 f"/repos/{self.repo}/{suffix}",
                 None if body is None else json.dumps(body).encode(),
                 {
@@ -144,12 +147,13 @@ class GitHub:
                 },
             )
             response = conn.getresponse()
-            require(response.status == (200 if body is None else 201), "GitHub request failed")
-            return json.loads(response.read(2**20))
+            require(response.status == (201 if method == "POST" else 200), "GitHub request failed")
+            return json.loads(response.read(limit))
         finally:
             conn.close()
 
-    def head(self, pr, actor, approval=False, expected_sha=None):
+    def pull(self, pr, actor):
+        """Return a live PR only if it and the operator are trusted."""
         require(actor in self.settings["operators"], "Unauthorized operator")
         permission = self.request(f"collaborators/{quote(actor, safe='')}/permission")
         require(permission["permission"] in ("admin", "write", "maintain"), "Write access required")
@@ -165,6 +169,11 @@ class GitHub:
         if pull["state"] == "closed" or pull.get("merged") is True:
             raise ClosedPullRequest("Closed PR")
         require(pull["state"] == "open", "Untrusted PR")
+        return pull
+
+    def head(self, pr, actor, approval=False, expected_sha=None):
+        pull = self.pull(pr, actor)
+        sha = pull["head"]["sha"]
         require(expected_sha is None or sha == expected_sha, "Head moved")
         if approval and self.settings.get("require_approval", True) is not False:
             latest = {}
@@ -192,7 +201,55 @@ class GitHub:
 
     def comment(self, pr, text):
         require(len(text) < COMMENT_LIMIT, "Review too large")
-        self.request(f"issues/{pr}/comments", {"body": text})
+        return self.request(f"issues/{pr}/comments", {"body": text})
+
+    def edit(self, comment_id, text):
+        """Only for comments of this controller, by the ID that GitHub returned for them."""
+        self.request(f"issues/comments/{comment_id}", {"body": text}, "PATCH")
+
+    def diff_range(self, pr):
+        """What the changed file list of a PR depends on."""
+        pull = self.request(f"pulls/{pr}")
+        head, base = pull["head"], pull["base"]
+        source = (head["repo"]["full_name"], base["repo"]["full_name"], base["ref"], base["sha"])
+        return head["sha"], source, pull["changed_files"]
+
+    def changed_files(self, pr, sha):
+        """Return (present, removed) paths of the whole PR diff at this head, or fail. Never return a part of it."""
+        before = self.diff_range(pr)
+        require(before[0] == sha, "Head moved")
+        total = before[2]
+        require(
+            type(total) is int and 0 <= total <= FILE_LIMIT,
+            f"More than {FILE_LIMIT} files changed. Comment `pulumi plan` with the folders to preview",
+        )
+        present, removed, names, count = set(), set(), set(), 0
+        for page in range(1, FILE_LIMIT // FILE_PAGE + 1):
+            # Entries carry their patch, so a page can be much larger than other answers.
+            entries = self.request(f"pulls/{pr}/files?per_page={FILE_PAGE}&page={page}", limit=2**24)
+            count += len(entries)
+            for entry in entries:
+                names.add(entry["filename"])
+                (removed if entry["status"] == "removed" else present).add(entry["filename"])
+                if entry["status"] == "renamed":
+                    removed.add(entry["previous_filename"])
+            if len(entries) < FILE_PAGE:
+                break
+        after = self.diff_range(pr)
+        require(after[0] == sha, "Head moved")
+        # The base can move under the same head and the same count.
+        require(
+            after == before,
+            "The pull request changed while GitHub listed its files. Comment `pulumi plan` with the "
+            "folders to preview",
+        )
+        # A name on two pages means that the list moved and another file is missing.
+        require(
+            count == len(names) == total,
+            "GitHub returned an incomplete list of changed files. Comment `pulumi plan` with the folders "
+            "to preview",
+        )
+        return present, removed - present
 
     def file(self, sha, name):
         blob = self.request(f"contents/{name}?ref={sha}")
