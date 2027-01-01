@@ -354,7 +354,7 @@ def test_slow_edit_of_an_older_push_is_corrected(auto, minute):
     auto.run(auto.push())
 
     def restore():
-        begin_push(auto, "c", 2, *changed("README.md"))
+        begin_push(auto, "c", 2, *changed("README.md"), before="b")
         auto.step("finish")
         assert "ccccccc" in auto.edits[1]
 
@@ -482,6 +482,24 @@ def test_late_skip_never_erases_the_warning_of_a_later_push(auto, first, second)
     back(finish=True)
     assert "no registered project changed" in auto.edits[1] and "Older" not in auto.edits[1]
     assert len(auto.comments) == 1 and notice(auto)["removed_folders"] == []
+
+
+def test_late_skip_keeps_a_warning_that_it_cannot_order(auto):
+    """Commits a, b, c and a again in one second. No signed commit links the first a to c."""
+    docs = changed("README.md")
+    begin_push(auto, "a", 1, *docs, before="9")
+    old = auto.run_id
+    begin_push(auto, "c", 1, *GONE, before="b")
+    auto.step("finish")
+    begin_push(auto, "a", 1, *docs, before="c")
+    latest = auto.run_id
+    run = finish_as(auto, old)
+    assert run["status"] == "succeeded" and run["notification_failed"]
+    assert len(auto.comments) == 1 and not auto.edits
+    assert "ccccccc" in notice(auto)["text"] and notice(auto)["removed_folders"] == [FOLDER]
+    assert not finish_as(auto, latest).get("notification_failed")
+    assert len(auto.comments) == 1 and "no registered project changed" in auto.edits[1]
+    assert notice(auto)["removed_folders"] == []
 
 
 def test_unknown_head_never_hides_a_new_removal_or_replaces_a_notice(auto):

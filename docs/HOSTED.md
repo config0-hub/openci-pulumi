@@ -344,10 +344,10 @@ it later, an older notice can come back until the next push. Compare its commit 
 PR head.
 
 Two pushes can share one second. Then the live head and the commits before and after each
-push tell which one is later. If they do not, the present notice stays, so it can name an
-older commit until the next push. If GitHub does not return the head, a newly removed
-project can still get its own notice. Otherwise the run keeps its result and sets
-`notification_failed`.
+push tell which one is later. If they do not, a notice of a removed project stays, so it can
+name an older commit until the next push. If GitHub does not return the head, every notice
+stays, but a newly removed project can still get its own. A run that could not tell sets
+`notification_failed` and keeps its result.
 
 GitHub does not resend a failed delivery by itself. Redeliver it from the webhook
 settings or comment `pulumi plan <folders>`. If one second holds the same push from
@@ -584,6 +584,7 @@ Use consistent reads for the actual run and folder rows.
   apply runs or its outcome is uncertain. Either can hold `unread_run_id`, the run of an
   earlier apply that could not be read yet. The `skip#<trigger_id>#<repo>#<pr>/meta` row
   holds the skip notice's comment ID, text, push time, commits and removed folders for 90 days.
+  `shown_removed` belongs to the text, and `removed_folders` lists what a sent comment told.
 * API acceptance writes the key reservation and run metadata together. The
   original deterministic request key now holds `api_run_id`. Earlier runs at
   that key remain replayable until expiry. Use the returned run ID for lookups.

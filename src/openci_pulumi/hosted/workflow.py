@@ -308,7 +308,7 @@ def link(git, reply):
     )
 
 
-def supersedes(git, run, notice, untold):
+def supersedes(git, run, notice, gone, untold):
     """Tell whether this push is later than the one in the notice. Fail if nothing shows it.
 
     Two pushes can share one second. Then the live head and the signed commit before each push tell
@@ -323,6 +323,8 @@ def supersedes(git, run, notice, untold):
     follows, followed = run.get("before") == notice.get("commit_hash"), notice.get("before") == commit
     if followed and not follows:
         return False
+    # Other pushes can lie between the two. Then a removal that only the notice shows must stay.
+    require(follows or not set(notice.get("shown_removed", [])) - set(gone), "Latest push unknown")
     # Without the head, only a new comment is safe. It tells of a removal and replaces no warning.
     require(live or (follows and not followed and untold), "Latest push unknown")
     return True
@@ -340,13 +342,14 @@ def publish_skip(db, git, run, text):
     while True:
         notice = db.get(key) or {"pk": key, "sk": "meta"}
         untold = set(gone) - set(notice.get("removed_folders", []))
-        if not supersedes(git, run, notice, untold):
+        if not supersedes(git, run, notice, gone, untold):
             return None  # The notice already covers a later push.
         # GitHub tells nobody about an edit, and a newly removed project can matter to its owner.
         fresh = "comment_id" not in notice or untold
         # Save first, so a slower run for an older push finds this one.
         notice.update(pushed_at=pushed, text=text, expire_ttl=int(time.time()) + 90 * 86400)
-        notice.update(commit_hash=run["commit_hash"], before=run.get("before"))
+        # What this text shows. The removed_folders are those that a sent comment told.
+        notice.update(commit_hash=run["commit_hash"], before=run.get("before"), shown_removed=gone)
         if not fresh:
             notice.update(removed_folders=gone)
         try:
