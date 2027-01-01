@@ -108,6 +108,8 @@ python3 -m zipfile -e dist/source.zip build/setup
    characters and a different random STS external ID of at least 16 characters.
    Use a token restricted to the registered repository with contents, metadata,
    PR, collaborator permission and review reads plus issue comment write access.
+   Add **Commit statuses** write access to also get a [result next to the merge
+   button](#commit-statuses). Everything else works without it.
    Register the exact repo, base, operators, reviewers, API role ARNs, bucket,
    account and Region. Reserve the two named target roles and put their prospective
    ARNs in the secret. Leave mutation gates disabled. Keep filled registrations
@@ -201,12 +203,12 @@ python3 -m zipfile -e dist/source.zip build/setup
 Post each command as one line in its own new comment. Start `pulumi` in column
 one and omit the trailing newline. Indented examples, quotes, fenced blocks,
 inline code and unrelated comments are ignored silently. Use the token returned
-by the intent instead of the placeholder. Check each terminal result before
+by the confirmation request instead of the placeholder. Check each terminal result before
 continuing.
 
-After preparing a read or consuming a confirmation, the controller tries
-to post the run ID and commit before dispatch. For a confirmation it also
-names the folder and the grace period. The run ID is the Step Functions
+After preparing a read, the controller tries to post the run ID and commit
+before dispatch. After consuming a confirmation it writes the folder, the run ID
+and the grace period into the comment that asked for the confirmation. The run ID is the Step Functions
 execution name. An operator can stop that execution during grace. Delivery
 can be delayed or fail, so check the execution and registry before acting
 on a missing or late reply. An accepted command can still fail its checks.
@@ -242,7 +244,8 @@ malformed, the PR result names the pinned file and omits its contents.
 Before starting any read job, the controller validates every
 selected manifest and folder configuration at the pinned SHA and fetches the
 programs as data. A malformed folder blocks the whole batch before role
-assumption. YAML parse errors name the pinned file and omit its contents.
+assumption. The result lists every folder that cannot run, up to the 20 of one request,
+with one reason each. YAML parse errors name the pinned file and line and omit its contents.
 Each submission rechecks its inputs against the recorded digest.
 Reads fan out together regardless of groups. A runtime failure fails the run
 while siblings can finish and show their own outcomes.
@@ -399,9 +402,13 @@ the full summary. A skipped, failed or abbreviated review cannot authorize
 a change, even after restoring registration. Run a new preview after upgrading
 because older runs lack this evidence.
 
-The intent comment identifies the source run, folder, head, account, Region,
-project, stack and backend for the selected step. Review the native delete
-and replacement counts against that source. Counts can include stack and
+The confirmation request opens with the planned counts of that folder, the folder and the
+AWS account. Deletions and replacements follow by registered public type, then any warning
+about an unmerged apply. One block holds the only command to copy, next to its exact expiry,
+the requester and the short commit. **Target and confirmation record** holds the source run,
+full commit, Region, project, stack, backend, native totals and the JSON for scripts.
+Change groups that do not fit are counted, never dropped silently. Review the native delete
+and replacement counts against the source preview. Counts can include stack and
 provider operations. Replacement phases can describe the same resource.
 **Apply can delete or replace resources even when destroy is disabled.**
 The destroy gates control the explicit destroy command. The fenced JSON contains `intent_id`,
@@ -414,6 +421,22 @@ with a one-second rounding allowance. Expiry after consumption is allowed.
 The workflow rechecks ownership, head, approval, source, gates and checkpoint
 evidence after grace. Closing the PR, revoking access or stopping the workflow
 during grace can prevent dispatch. Changes after the last check can race a job.
+
+### One comment per change
+
+The comment that asks for a confirmation also shows what happens next: the wait, the run
+and the result. The record with its JSON stays in the comment, marked as used. Each new
+request gets its own comment, so earlier changes stay on the PR as history.
+
+* GitHub sends no notification for an edit, and no `created` webhook event. Look at the
+  comment or the console for the result.
+* If the comment was deleted or GitHub refuses the edit twice, the controller posts the
+  progress and the result as new comments.
+* A rejected, repeated or expired confirmation gets its own reply. It never changes the
+  comment of the request.
+* If the comment stops changing, for example because an operator stopped the run, check the
+  run in the registry. The comment alone never proves that nothing is running.
+* Requests from before this version get a new comment for their result, as before.
 
 ### What the review means
 
@@ -481,14 +504,61 @@ Commit `aaaaaaa`. Requested by ci-service.
   the reason, also next to folders that can change. No command is suggested for it. A
   pipeline step needs the gates of every remaining folder. If one is closed, a request for
   a later step names that gate instead of suggesting an earlier step.
-* The progress reply changes to a short note with a link once the run ends. If the
+* The progress reply of a read changes to a short note with a link once the run ends. If the
   outcome is uncertain it says **result unknown** and **Do not resubmit**, even when the
   result itself could not be posted.
+* **Review only** comes before the changes if the account gate, the registration or the
+  repository blocks every apply or destroy that could follow. It names the closed gate.
+* **Nothing was changed by this run** appears only if an apply or destroy provably ended before
+  any change. An uncertain result never says it.
+* If another run holds the folder, the result names the kind of run and its PR, if it has
+  one. It says what to wait for and whether the confirmation was used.
+* A failure shows every recorded category with the next thing to check. Pulumi's own text
+  can contain secrets, so it is not published, and the result says so.
+* When a later preview of every folder that a skipped preview left out has posted its result,
+  the old skip notice changes to a short note with a link. The notice that no registered
+  project changed does the same after any later preview. A notice about removed projects stays.
 * An apply or destroy result names who requested and who confirmed it. If the
   confirmation was rejected, for example because its token was used or expired, the result
   says **Confirmation attempted by** instead. It names the requester only if known.
 * A drift finding does not make the check fail. The result suggests finding the cause
   and never recommends an apply as the repair.
+
+### Commit statuses
+
+Each preview from a PR also reports one result per folder next to the merge button, on the
+exact commit it reviewed. The context is `openci-pulumi/preview/<folder>` for a plan and
+`openci-pulumi/destroy-preview/<folder>` for a destroy preview. The link opens the result.
+
+| State | Meaning |
+| --- | --- |
+| success | The folder was previewed and its full review is on the PR. If another folder failed, the text says that the run is incomplete |
+| failure | The preview of this folder failed, or the run was refused before it started |
+| error | The outcome is unknown, or the full review could not be published |
+
+Green means **previewed**, not approved or safe to apply. The text gives the planned counts.
+No gate of this controller reads a status, and a status never authorizes a change.
+
+The token needs the **Commit statuses** write permission of a fine-grained token, or
+`repo:status` of a classic one. Without it, previews, comments and changes work as before.
+The run then carries `commit_status_failed`, the console says so and the controller log names
+the kind of error.
+
+Before you require a context in branch protection:
+
+* Folders without a preview get no status. This includes skipped automatic previews, removed
+  projects, drift checks, reports, API runs, applies and destroys. A PR that never previews
+  the folder then waits forever on a required context. Require only folders that every PR
+  previews, or comment the plan command on the PR.
+* There is no pending state, because a stopped controller could not end it. A missing status
+  means that no result was reported.
+* A status belongs to one commit. After a push the new commit needs its own preview. A change
+  of the base branch or of live resources does not turn a green status red.
+* If a later request for the same commit is refused, a published preview that is still the
+  latest of its folder keeps its status.
+* Two controllers that register the same folder of one repository write the same context.
+
+### Earlier applies from other pull requests
 
 **Another PR last applied here** appears on a preview and on the confirmation
 prompt if the latest apply to that target came from a different PR that is not
@@ -521,6 +591,7 @@ warn about an unmerged apply. The evidence differs.
 | Apply | Applies the reviewed plan file | Runs the program again. Changes can differ from the preview |
 | Apply and destroy counts | Terraform's own result | Pulumi's native totals, which can include the stack and provider |
 | Failure | Redacted error text | A fixed failure category and where to look |
+| Field values before and after | Shown with redaction | Never shown, because the worker returns no field values |
 | Drift commands | Pipelines | Folders or pipelines. The result gives native totals per folder, not which resources drifted |
 | Automatic previews | On by default for a new standalone repository | Off until you turn them on |
 | Files that select a folder | Any file under a configured folder | The three project inputs |
@@ -569,13 +640,17 @@ Use consistent reads for the actual run and folder rows.
   status or index entry. Separate `progress` and `summary` sort keys reserve
   the acceptance and terminal PR replies. Each reservation lasts for the run
   retention period. The controller never retries a lost progress POST.
+  The `prompt` sort key of the requesting run holds the comment ID of its confirmation
+  request and the reviewed counts.
 * Runs started by a push carry `request_source=pull_request`, `event` and `before`, the
   commit before the push or `opened`. They can
   carry `skipped`, `removed_folders` and, like any PR run, `newer_head` or
   `busy_folder`. In a run with `confirm`, `actor` sent the confirmation. It was accepted
   only if the run also has `source_run_id`. `requested_by` names the requester if known.
   A plan, apply or destroy can carry `blocked_folders`, whose repository config refuses
-  the change.
+  the change. `busy_run` gives the action and PR number of the run that held `busy_folder`
+  and whether it had `ended`. `reasons` lists one reason per folder that could not run.
+  `commit_status_failed` says that GitHub did not take every commit status.
   A previewed folder can carry `unmerged_apply` with the PR number, state, author,
   apply time, check time and `complete`. If `complete` is false, that apply did not report
   success, and `earlier` lists the older PRs in the same form. `apply_history_unknown` says
@@ -585,6 +660,9 @@ Use consistent reads for the actual run and folder rows.
   earlier apply that could not be read yet. The `skip#<trigger_id>#<repo>#<pr>/meta` row
   holds the skip notice's comment ID, text, push time, commits and removed folders for 90 days.
   `shown_removed` belongs to the text, and `removed_folders` lists what a sent comment told.
+  `retired` marks a notice that a later preview replaced. The
+  `busy#<trigger_id>#<repo>#<pr>/meta` row lists skipped previews and the folders that still
+  `missing` a result, also for 90 days.
 * API acceptance writes the key reservation and run metadata together. The
   original deterministic request key now holds `api_run_id`. Earlier runs at
   that key remain replayable until expiry. Use the returned run ID for lookups.
@@ -650,7 +728,8 @@ external execution service is aws-execution-engine `2635b40` contract 5.2.
 
 On a caught workflow failure, Abort records the terminal outcome and handles
 locks before attempting a PR summary. Finish and Abort reserve a single reply
-between them. If the registration is unavailable or changed, GitHub is
+between them. For a confirmed change Abort can still write the outcome into the comment of
+the request, because an edit adds no second reply. If the registration is unavailable or changed, GitHub is
 unreachable or a previous summary was already attempted, the abort notice may
 be absent. Check the registry even if an earlier success comment appeared
 before a terminal write failed. The separate EventBridge finalizer has only

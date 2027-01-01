@@ -83,7 +83,10 @@ evidence, replaced state, interrupted grace, missing markers, partial reads,
 failed publication, lost terminal writes, ambiguous starts and lock ownership.
 Result tests drive the signed comment through to the PR reply. They cover outcomes,
 order, truncation, the size limit, rejected confirmations, failed siblings, busy
-targets, older commits, progress edits and the unmerged apply notice. Recovery tests
+targets, older commits, progress edits and the unmerged apply notice. Comment tests follow
+one comment from request to result, including a deleted comment, a request from an older
+version and an interrupted run. They also cover commit statuses, a token without that
+permission, closed gates and retired skip notices. Recovery tests
 cover applies that failed early, partly or without an answer, unreadable apply history,
 lost lock races, closed pipeline gates and interrupted runs. Automatic preview tests sign `opened` and `synchronize` events
 and follow them through ingress, registry, the sealed job and the PR result. They

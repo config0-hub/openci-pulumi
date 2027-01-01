@@ -71,12 +71,19 @@ not exercise the webhook, permissions, engine or targets. Replan after upgrades.
 
 ### Upgrade to the current PR results
 
-The upgrade needs no change to parameters, roles, token or registration. Drain runs
+The upgrade needs no change to parameters, roles or registration. The existing token keeps
+working. To also get a [result next to the merge button](HOSTED.md#commit-statuses), give it
+the **Commit statuses** write permission. Until then each PR preview records
+`commit_status_failed` and nothing else changes. Drain runs
 and replan as above. New PR results use the
 [outcome-first format](HOSTED.md#read-a-pr-result). If a script reads PR replies,
 check it first. The fenced confirmation JSON and the line
 `openci-pulumi **<action> <status>**` remain, and that line now sits under
 **Run details and files**. Progress replies are edited when a run ends.
+
+The result of an apply or destroy now appears in the comment that asked for the
+confirmation. GitHub sends no notification and no `created` event for that edit. A script
+that waits for a new comment must read the registry or the edited comment instead.
 
 [Automatic previews](HOSTED.md#automatic-previews) stay off after an upgrade. To use
 them, set `"auto_plan": true` in the registration secret and add **Pull requests**
