@@ -55,6 +55,10 @@ CATEGORY_ONLY = (
     "Only the kind of failure is published, because Pulumi's own text can contain secrets. "
     "Pulumi can have reported more than one error."
 )
+INTERRUPTED = "Workflow interrupted. An engine job may still be running"
+# The job reports this one for the export after an update too. So it does not prove an early end.
+LOCKED = "stack locked"
+USED = "This confirmation was used."
 USED_TOKEN = "Token already used. Do not resubmit. Check the previous run"
 DOING = {
     "plan": "Planning",
@@ -62,11 +66,26 @@ DOING = {
     "drift": "Checking drift of",
     "report": "Reporting on",
 }
+STILL_BUSY = "If the folder stays busy, check that run and its engine job with an operator. Do not clear its lock."
 PR_STATES = {
     "open": "Open, not merged.",
     "closed": "Closed without merging.",
     "unknown": "Its merge status could not be checked, so it may be merged by now.",
 }
+
+
+# What the comment of a request keeps when it shows progress or a result.
+RECORDED = (
+    "intent_id",
+    "token",
+    "expires_at",
+    "pipeline",
+    "step_index",
+    "action",
+    "folders",
+    "source_run_id",
+    "commit_hash",
+)
 
 
 def read_command(verb, selection):
@@ -371,26 +390,59 @@ def unread(rows):
 
 
 def guidance(run, rows, settings=None):
+    """Return what to do after a failed run. Say so if it used up its confirmation."""
+    text = advice_for(run, rows, settings)
+    if run["action"] in GRACE and confirmed(run) and USED not in text:
+        return f"{USED} {text}".strip()
+    return text
+
+
+def renew(run, selection, settings, lead="Run", *, planned=False):
+    """Say how to get a new confirmation, or which closed gate refuses one."""
+    if closed := gates_closed(run, run.get("selection", []), settings)[1]:
+        return closed
+    request = f"`{request_command(run['action'], selection)}` gives you a new confirmation."
+    if planned:
+        return f"Then {request}"
+    return f"{lead} `{plan_command(run['action'], selection)}` and review it. Then {request}"
+
+
+def advice_for(run, rows, settings):
     action = run["action"]
     reasons = {run.get("reason"), *(row.get("reason") for row in rows)}
     checkpoint = run.get("checkpoint") or {}
     selection = checkpoint or run
     if "confirm" in run and not checkpoint:
         selection = {"folders": run.get("selection")}
+    busy = run.get("busy_run") or {}
     if "Target busy" in reasons and action not in GRACE:
         # Automatic and manual reads share one rule. Nothing waits for the lock.
+        return f"Skipped, not queued. {holder(run)} comment `{again(run, selection)}`. " + (
+            STILL_BUSY
+            if busy.get("releasing")
+            else "Do not resubmit or clear locks while its outcome is uncertain. "
+            "Check the owning run and engine job with an operator."
+        )
+    if "Target busy" in reasons and busy.get("same_confirmation"):
         return (
-            f"Skipped, not queued. {holder(run)} "
-            f"comment `{again(run, selection)}`. Do not resubmit or clear locks while its outcome "
-            "is uncertain. Check the owning run and engine job with an operator."
+            f"Another comment with this same confirmation came first. Its run holds "
+            f"`{run['busy_folder']}`. Do not confirm again. Check that run and wait for its result on "
+            "this pull request."
         )
     if "Target busy" in reasons:
         text = f"{holder(run)} run `{plan_command(action, selection)}` and review it. "
         text += gates_closed(run, run.get("selection", []), settings)[1] or (
             f"Then `{request_command(action, selection)}` gives you a new confirmation."
         )
-        if "confirm" in run:
+        if run.get("confirm_unused"):
             text += " This confirmation was not used, but it can expire or be replaced while you wait."
+        elif "confirm" in run:
+            text += (
+                " This run did not use the confirmation, but another one can have. "
+                "Check the earlier runs before you confirm again."
+            )
+        if busy.get("releasing"):
+            return f"{text} {STILL_BUSY}"
         return f"{text} Do not resubmit or clear locks while the outcome of that run is uncertain."
     if run.get("incomplete") and not reasons - {None}:
         plan = f"pulumi plan{' --destroy' if action == 'plan_destroy' else ''}"
@@ -404,7 +456,7 @@ def guidance(run, rows, settings=None):
         return f"Split this change into smaller ones, then run `{plan_command(action, run)}`."
     if advice := file_advice(run):
         return f"{advice} Then run `{again(run, selection)}`."
-    lock_issue = reasons & {"stack locked", "Lock lost"}
+    lock_issue = reasons & {LOCKED, "Lock lost"}
     if run["status"] == "infrastructure_error" and not lock_issue:
         errors = [row for row in rows if row["status"] == "infrastructure_error"]
         # Match release's fallback for older rows. Abort omits rows even after dispatch.
@@ -413,12 +465,15 @@ def guidance(run, rows, settings=None):
             return (
                 "Jobs with infrastructure errors were not dispatched. "
                 "Check the controller run and correct the cause before making a new request."
-            ) + (" This confirmation was used." if action in GRACE and confirmed(run) else "")
+            )
     if run["status"] == "infrastructure_error" or lock_issue:
-        return (
+        text = (
             "Check the owning run and engine job with an operator. "
             "Do not resubmit or clear locks while the outcome is uncertain."
         )
+        if run["status"] == "failed" and LOCKED in reasons and action in GRACE and confirmed(run):
+            text += " " + renew(run, selection, settings, "After the operator has settled it, run")
+        return text
     if "Head moved" in reasons and run.get("request_source") == "pull_request":
         return (
             "This result does not cover the new commit, which gets its own automatic preview. "
@@ -446,12 +501,14 @@ def guidance(run, rows, settings=None):
             return f"Run `{read_command(action, selection)}` on this PR at the new head."
         plan = plan_command(action, selection)
         advice = f"Run `{plan}` on this PR and review the fresh preview."
+        if confirmed(run):
+            advice += f" {renew(run, selection, settings, planned=True)}"
         if "Replan after current checkpoints" in reasons:
             return advice
         if checkpoint.get("step_index", 1) > 1:
             # Any closed gate of the pipeline also refuses its first step.
             if closed_gates := gates_closed(run, run.get("selection", []), settings)[1]:
-                return f"{advice} {closed_gates}"
+                return advice if confirmed(run) else f"{advice} {closed_gates}"
             first = request_command(action, dict(checkpoint, step_index=1))
             advice += f" If earlier checkpoints are missing or invalid, restart with `{first}`."
         return advice
@@ -460,7 +517,7 @@ def guidance(run, rows, settings=None):
             return "Get that approval, then repeat this comment while the preview is current."
         closed = gates_closed(run, run.get("selection", []), settings)[1]
         request = f"Get that approval, then run `{request_command(action, selection)}`."
-        return f"This confirmation was used. {closed or request}"
+        return f"{USED} {closed or request}"
     causes = {}
     if not rows and (advice := known(run.get("reason"))):
         causes[advice] = []
@@ -476,12 +533,7 @@ def guidance(run, rows, settings=None):
     if action not in GRACE:
         return f"{text}Then run `{again(run, selection)}`." if causes else ""
     if confirmed(run) and untouched(run, rows):
-        closed = gates_closed(run, run.get("selection", []), settings)[1]
-        request = (
-            f"Run `{plan_command(action, selection)}` and review it. "
-            f"Then `{request_command(action, selection)}` gives you a new confirmation."
-        )
-        return f"{text}This confirmation was used. {closed or request}"
+        return f"{text}{USED} {renew(run, selection, settings)}"
     if not rows or untouched(run, rows):
         return f"{text}Then repeat the command." if text else ""
     return f"{text}Check for partial changes and reconcile state before a new preview."
@@ -524,6 +576,8 @@ def file_advice(run):
         )
     if changed:
         parts.append(CAUSES["Target changed"])
+    if any("Invalid YAML in " in text for text in reasons):
+        parts.append("A file with invalid YAML shows only its first error, so more can follow.")
     return " ".join(parts)
 
 
@@ -537,6 +591,8 @@ def holder(run):
         if number := found.get("pr_number"):
             who += f" of [PR #{number}](https://github.com/{run['repo_name']}/pull/{number})"
         who += ","
+    if found.get("releasing"):
+        return f"{who} held {held}. It has ended and is releasing that folder now. After that,"
     if found.get("ended"):
         return (
             f"{who} holds {held}. It ended without a certain result, so an operator must reconcile it "
@@ -547,8 +603,10 @@ def holder(run):
 
 def unsure(run):
     """Tell whether an earlier run can have used the same token. Then say nothing that sounds final."""
-    return run.get("reason") == USED_TOKEN or (
-        "confirm" in run and run.get("reason") == "Head moved" and not run.get("selection")
+    return (
+        run.get("reason") == USED_TOKEN
+        or (run.get("busy_run") or {}).get("same_confirmation") is True
+        or ("confirm" in run and run.get("reason") == "Head moved" and not run.get("selection"))
     )
 
 
@@ -562,7 +620,11 @@ def untouched(run, rows):
         row["status"] not in ("succeeded", "running")
         and (
             not row.get("dispatch_possible", bool(row.get("execution_id")))
-            or (row["status"] == "failed" and row.get("reason") in UNCHANGED_FAILURES)
+            or (
+                row["status"] == "failed"
+                and row.get("reason") in UNCHANGED_FAILURES
+                and row["reason"] != LOCKED
+            )
         )
         for row in rows
     )
@@ -761,6 +823,11 @@ def report(run, rows, settings=None, rooms=None):
         parts.append("\n".join([f"{run['reason']}.", *(f"- {text}." for text in several)]))
     if untouched(run, rows) and not unsure(run):
         parts.append("**Nothing was changed by this run.**")
+    if action in GRACE and any(row.get("reason") == LOCKED for row in rows):
+        parts.append(
+            "The job met a locked stack but does not report at which step. "
+            "This result does not prove that nothing changed."
+        )
     # The title of one preview or clean check already says everything.
     told = status == "succeeded" and (action in PREVIEW.values() or run.get("drift_detected") is False)
     if len(rows) > 1 or (rows and not told):
@@ -833,22 +900,26 @@ def machine(run, label):
     )
 
 
-def accepted(run, started=False):
-    """Describe a run that is not over. A confirmed change shows its wait first, then that it started."""
+def accepted(run, ready_at=None):
+    """Describe a run that is not over. A confirmed change first shows until when it waits.
+
+    Nobody may be able to edit the waiting text later. So it names a time and claims nothing after it.
+    """
     action = run["action"]
     names = ", ".join(f"`{name}`" for name in run["jobs"])
     line = machine(run, f"{'plan --destroy' if action == 'plan_destroy' else action} accepted")
     if "confirm" not in run:
         commit = f"Commit `{run['commit_hash'][:7]}`. {people(run)}"
         return f"⏳ **{DOING[action]} {names}.** {commit}\n\n{line}"
-    text = f"## ⏳ Pulumi {action} of {names}: " + (
-        "running" if started else "confirmed, not started yet"
-    )
+    text = f"## ⏳ Pulumi {action} of {names}: " + ("confirmed" if ready_at else "running")
     text += f"\n\nCommit `{run['commit_hash'][:7]}`. {people(run)}\n\n"
-    if not started:
+    if ready_at:
+        until = datetime.fromtimestamp(ready_at, timezone.utc)
         text += (
-            f"Confirmation received. Waiting at least {GRACE[action]} seconds before dispatch. "
-            "An operator can stop this Step Functions run during the wait. "
+            f"Confirmation received. Pulumi does not start before **{until:%Y-%m-%d %H:%M:%S} UTC**, "
+            f"at least {GRACE[action]} seconds after the confirmation. "
+            "An operator can stop this Step Functions run until then. After that time Pulumi can be "
+            "running, even if this comment still says confirmed. "
         )
     text += (
         "This comment changes when the run ends. If it does not, check the run in the registry or the "
@@ -877,6 +948,8 @@ def settled(run, url, rows=(), settings=None):
         text += f" [See the result]({url})."
     elif run.get("notification_failed"):
         text += " Its result could not be posted here. Check the registry or the console."
+    elif run.get("reason") == INTERRUPTED:
+        text += " Its result may be missing here. Check the registry or the console."
     else:
         text += " See the result below."
     if advice:
@@ -895,7 +968,12 @@ def replaced(entry, url):
             f"has run.{see}"
         )
     names = ", ".join(f"`{name}`" for name in entry["folders"])
-    text = f"⏭️ The preview of {names} at {commit} was skipped. A later preview has run.{see}"
+    text = f"⏭️ The preview of {names} at {commit} was skipped. " + (
+        "The preview of the same commit that was running then has now ended."
+        if entry.get("held")
+        else "A later preview has run."
+    )
+    text += see
     return f"{text}\n\n{machine(entry, f'{entry["action"]} {entry["status"]}')}"
 
 

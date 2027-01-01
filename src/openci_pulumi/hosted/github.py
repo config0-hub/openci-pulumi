@@ -26,15 +26,30 @@ DIFF_UNREADABLE = (
 )
 
 
-class Refusals(Failure):
-    """Every folder that cannot run, each with its own safe reason."""
+class Unconfirmed(Failure):
+    """GitHub answered with its own error. It can still have done what was asked."""
 
-    def __init__(self, reasons, total):
-        super().__init__(
-            reasons[0]
-            if len(reasons) == 1
-            else f"{len(reasons)} of {total} selected folders cannot run. No folder was started"
-        )
+
+class Problems(Failure):
+    """Every problem found in one folder, each with a safe text."""
+
+    def __init__(self, reasons):
+        super().__init__(". ".join(reasons))
+        self.reasons = reasons
+
+
+def problems(exc):
+    return exc.reasons if isinstance(exc, Problems) else [str(exc)]
+
+
+class Refusals(Failure):
+    """Every problem that keeps the selected folders from running."""
+
+    def __init__(self, reasons, failed, total):
+        text = f"{failed} of {total} selected folders cannot run. No folder was started"
+        if total == 1:
+            text = f"{len(reasons)} problems were found in the selected folder. It was not started"
+        super().__init__(reasons[0] if len(reasons) == 1 else text)
         self.reasons = reasons
 
 
@@ -157,6 +172,40 @@ def load_yaml(filename, source):
         raise Failure(f"{exc} in `{filename}`") from None
 
 
+def folder_gates(filename, source, binding):
+    """Return the parsed file and both gates. Name every gate that is wrong."""
+    data = load_yaml(filename, source)
+    require(
+        isinstance(data, dict) and set(data) <= {"apply", "destroy"}, f"Invalid gates in `{filename}`"
+    )
+    gates, wrong = {}, []
+    for action in ("apply", "destroy"):
+        block = data.get(action, {"allow": False})
+        if isinstance(block, dict) and set(block) == {"allow"} and type(block["allow"]) is bool:
+            gates[action] = block["allow"]
+        else:
+            wrong.append(
+                f"Invalid folder gate `{action}` in `{filename}`. "
+                "Use only `allow: true` or `allow: false`"
+            )
+    if wrong:
+        raise Problems(wrong)
+    return data, gates
+
+
+def project_manifest(filename, source, binding):
+    project = load_yaml(filename, source)
+    require(
+        isinstance(project, dict)
+        and set(project) <= {"name", "description", "runtime"}
+        and isinstance(project.get("description", ""), str)
+        and project.get("name") == binding["project"]
+        and project.get("runtime") == "python",
+        "Expected registered Python project: "
+        f"`{filename}` needs the registered name, `runtime: python` and no other settings",
+    )
+
+
 class GitHub:
     def __init__(self, settings):
         self.settings = settings
@@ -178,6 +227,8 @@ class GitHub:
                 },
             )
             response = conn.getresponse()
+            if response.status >= 500:
+                raise Unconfirmed("GitHub request failed")
             require(response.status == (201 if method == "POST" else 200), "GitHub request failed")
             return json.loads(response.read(limit))
         finally:
@@ -350,37 +401,31 @@ class GitHub:
             raise Failure(f"Cannot read `{name}` at this commit. {exc}") from None
 
     def config(self, sha, folder):
+        """Read the three project inputs. Report every problem that can be seen in one pass."""
         binding = self.settings["targets"][folder]
         root = path(folder) + "/"
-        config_path = root + ".openci_pulumi/config.yaml"
-        data = load_yaml(config_path, self.project_file(sha, config_path))
-        require(
-            isinstance(data, dict) and set(data) <= {"apply", "destroy"},
-            f"Invalid gates in `{config_path}`",
-        )
-        gates = {}
-        for action in ("apply", "destroy"):
-            block = data.get(action, {"allow": False})
-            require(
-                isinstance(block, dict) and set(block) == {"allow"} and type(block["allow"]) is bool,
-                f"Invalid folder gate `{action}` in `{config_path}`. Use only `allow: true` or `allow: false`",
-            )
-            gates[action] = block["allow"]
-
-        manifest_path = root + "Pulumi.yaml"
-        manifest = self.project_file(sha, manifest_path)
-        project = load_yaml(manifest_path, manifest)
-        require(
-            isinstance(project, dict)
-            and set(project) <= {"name", "description", "runtime"}
-            and isinstance(project.get("description", ""), str)
-            and project.get("name") == binding["project"]
-            and project.get("runtime") == "python",
-            "Expected registered Python project: "
-            f"`{manifest_path}` needs the registered name, `runtime: python` and no other settings",
-        )
+        found, wrong = {}, []
+        for name, check in (
+            (".openci_pulumi/config.yaml", folder_gates),
+            ("Pulumi.yaml", project_manifest),
+            ("__main__.py", None),
+        ):
+            filename = root + name
+            try:
+                source = self.project_file(sha, filename)
+                found[name] = source, check(filename, source, binding) if check else None
+            except Failure as exc:
+                wrong += problems(exc)
+            except UNREADABLE:
+                if not wrong:
+                    raise
+                # What is already known stays useful without this file.
+                wrong.append(f"Cannot read `{filename}` at this commit")
+        if wrong:
+            raise Problems(wrong)
+        data, gates = found[".openci_pulumi/config.yaml"][1]
         # The program crosses the controller as opaque UTF-8 data only.
-        files = {"Pulumi.yaml": manifest, "__main__.py": self.project_file(sha, root + "__main__.py")}
+        files = {name: found[name][0] for name in ("Pulumi.yaml", "__main__.py")}
         pin = digest(
             [sha, folder, files, data, binding, self.settings["roles"], self.settings["external_id"]]
         )

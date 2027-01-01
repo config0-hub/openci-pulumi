@@ -165,9 +165,11 @@ class Harness:
         assert path.startswith("contents/") and path.endswith("?ref=" + self.source_sha)
         name = path.split("?")[0].removeprefix("contents/")
         blob = (
-            self.overrides.get(name, json.dumps(self.pipeline))
+            self.overrides[name]
+            if name in self.overrides
+            else json.dumps(self.pipeline)
             if "pipelines/" in name
-            else self.overrides.get(name, Path(name).read_text())
+            else Path(name).read_text()
         ).encode()
         return {
             "type": "file",

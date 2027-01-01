@@ -2,11 +2,15 @@
 
 import json
 import re
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from botocore.exceptions import ClientError
 
-from openci_pulumi.hosted import comments, github, ingress, status
-from openci_pulumi.hosted.registry import folder_key
+from openci_pulumi.hosted import comments, github, ingress, notices, status, workflow
+from openci_pulumi.hosted.registry import Registry, folder_key
+from openci_pulumi.results import MARKER
 from tests.hosted_harness import FOLDER, IDENTITY, OTHER, SHA
 from tests.test_hosted_results import head, item, results, visible
 
@@ -38,6 +42,35 @@ def github_calls(host, monkeypatch, refuse):
         return answer(path, body, method, limit)
 
     monkeypatch.setattr(host, "answer", limited)
+
+
+def unread(monkeypatch, lost):
+    """Let the registry refuse the matching reads."""
+    get = Registry.get
+
+    def limited(self, pk, sk="meta"):
+        if lost(pk, sk):
+            raise ClientError({"Error": {"Code": "ThrottlingException"}}, "GetItem")
+        return get(self, pk, sk)
+
+    monkeypatch.setattr(Registry, "get", limited)
+
+
+def start(host, command):
+    """Accept a command and dispatch its first folder. Return the run and its engine request."""
+    event = host.hook(command) if isinstance(command, str) else command
+    host.run_id = host.accept(event)["run_id"]
+    prepared = host.step("prepare")
+    host.now += prepared["wait"]
+    assert host.step("submit", folder=prepared["folders"][0])["pending"]
+    return host.run_id, host.requests[-1]
+
+
+def end(host, run_id, request, folder=FOLDER):
+    host.run_id = run_id
+    host.engine(request)
+    host.step("poll", folder=folder)
+    host.step("finish")
 
 
 # The confirmation request
@@ -107,7 +140,8 @@ def test_one_comment_from_request_to_result(host, action):
     host.run_id = host.accept(host.hook(f"pulumi {action} confirm {token}"))["run_id"]
     host.now += host.step("prepare")["wait"]
     waiting = host.shown(prompt)
-    assert "confirmed, not started yet" in head(waiting) and "Do not confirm again" in waiting
+    assert head(waiting).endswith(": confirmed") and "Do not confirm again" in waiting
+    assert re.search(r"does not start before \*\*\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC\*\*", waiting)
     assert f"openci-pulumi **{action} accepted** · run `{host.run_id}`" in waiting
     assert host.step("submit", folder=FOLDER)["pending"]
     assert head(host.shown(prompt)).endswith(": running")
@@ -159,6 +193,85 @@ def test_result_is_posted_when_no_earlier_comment_can_change(host, monkeypatch):
     run = host.run("pulumi apply confirm " + host.token())
     assert "notification_failed" not in run and len(host.comments) == prompt + 2
     assert head(host.comments[-1]) == f"## ✅ Pulumi apply of `{FOLDER}` finished"
+
+
+@pytest.mark.parametrize("cause", ["deleted", "older", "lost edit"])
+def test_running_shows_in_the_comment_that_follows_the_run(host, monkeypatch, cause):
+    prompt = change(host)
+    token, asked, lost = host.token(), machine_data(host.comments[-1]), []
+    if cause == "deleted":
+        github_calls(host, monkeypatch, lambda path, method: path == f"issues/comments/{prompt}")
+    elif cause == "older":
+        host.db.table.delete_item(Key={"pk": "run#" + host.run_id, "sk": "prompt"})
+    else:
+        # The first edit shows the wait. Only the next one is lost.
+        github_calls(
+            host,
+            monkeypatch,
+            lambda path, method: method == "PATCH" and lost.append(1) or len(lost) == 2,
+        )
+    run_id, request = start(host, "pulumi apply confirm " + token)
+    active = prompt if cause == "lost edit" else prompt + 1
+    assert head(host.shown(active)) == f"## ⏳ Pulumi apply of `{FOLDER}`: running"
+    assert "can stop" not in host.shown(active) and "does not start" not in host.shown(active)
+    end(host, run_id, request)
+    assert head(host.shown(active)) == f"## ✅ Pulumi apply of `{FOLDER}` finished"
+    assert len(host.comments) == active and len(host.mutations) == 1
+    assert machine_data(host.shown(prompt)) == asked
+
+
+def test_waiting_text_stays_true_when_no_edit_shows_the_start(host, monkeypatch):
+    prompt = change(host)
+    token, tried = host.token(), []
+    answer = host.answer
+
+    def limited(path, body=None, method=None, limit=None):
+        if method == "PATCH" and ": running" in body["body"]:
+            tried.append(path)
+            raise OSError("lost")
+        return answer(path, body, method, limit)
+
+    monkeypatch.setattr(host, "answer", limited)
+    run_id, request = start(host, "pulumi apply confirm " + token)
+    text = host.shown(prompt)
+    assert len(tried) == 2 and "not started" not in text
+    assert "can stop this Step Functions run until then" in text
+    assert "After that time Pulumi can be running" in text
+    end(host, run_id, request)
+    assert "finished" in head(host.shown(prompt)) and len(host.comments) == prompt
+
+
+@pytest.mark.parametrize("lost", ["request", "progress", "both"])
+def test_lost_registry_read_keeps_the_record_and_the_result(host, monkeypatch, lost):
+    prompt = change(host)
+    token, asked = host.token(), machine_data(host.comments[-1])
+    run_id, request = start(host, "pulumi apply confirm " + token)
+    host.engine(request)
+    host.step("poll", folder=FOLDER)
+    parts = {"request": ("prompt",), "progress": ("progress",), "both": ("prompt", "progress")}[lost]
+    unread(
+        monkeypatch,
+        lambda pk, sk: sk in parts or ("prompt" in parts and pk.startswith("intent#")),
+    )
+    host.step("finish")
+    text = host.shown(prompt)
+    assert head(text) == f"## ✅ Pulumi apply of `{FOLDER}` finished"
+    assert machine_data(text) == asked and len(host.comments) == prompt
+
+
+def test_unreadable_request_at_the_start_keeps_the_record(host, monkeypatch):
+    prompt = change(host)
+    token, asked = host.token(), machine_data(host.comments[-1])
+    with monkeypatch.context() as patch:
+        unread(patch, lambda pk, sk: sk == "prompt")
+        run_id, request = start(host, "pulumi apply confirm " + token)
+    assert host.shown(prompt) == host.comments[prompt - 1]
+    assert head(host.shown(prompt + 1)).endswith(": running")
+    end(host, run_id, request)
+    # The result goes to the request again, and the other comment points to it.
+    assert "finished" in head(host.shown(prompt)) and machine_data(host.shown(prompt)) == asked
+    assert f"[See the result]({host.comment_url(prompt)})" in host.shown(prompt + 1)
+    assert len(host.comments) == prompt + 1
 
 
 def test_refused_confirmations_never_touch_the_comment(host):
@@ -241,14 +354,135 @@ def test_uncertain_and_unpublished_previews_are_errors(host, monkeypatch):
     host.engine(host.requests[0])
     host.step("poll", folder=FOLDER)
     host.step("abort")
-    assert states(host) == {PLAN + FOLDER: "success", PLAN + OTHER: "error"}
-    assert "run is incomplete" in host.statuses[0]["description"]
+    # The comment says not to resubmit. No folder of an interrupted run can look finished beside it.
+    assert states(host) == {PLAN + FOLDER: "error", PLAN + OTHER: "error"}
+    assert "Do not resubmit" in host.shown() and "1 to update" in host.statuses[0]["description"]
     host.statuses.clear()
     github_calls(host, monkeypatch, lambda path, method: path == "issues/7/comments")
     host.run("pulumi plan " + FOLDER, "failed")
     assert states(host) == {PLAN + FOLDER: "error"}
     assert "Full review not published" in host.statuses[0]["description"]
     assert "target_url" not in host.statuses[0]
+
+
+def test_interrupted_preview_is_red_after_its_only_folder_finished(host):
+    _, request = start(host, "pulumi plan " + FOLDER)
+    host.engine(request)
+    host.step("poll", folder=FOLDER)
+    host.step("abort")
+    (entry,) = host.statuses
+    assert entry["state"] == "error" and "1 to update" in entry["description"]
+    assert entry["description"].startswith("Run interrupted. Check it before a new preview.")
+    assert "Do not resubmit" in host.shown(2) and "not published" not in entry["description"]
+
+
+def test_uncertain_sibling_takes_nothing_from_a_published_folder(host):
+    host.run_id = host.accept(host.hook("pulumi plan pipeline demo"))["run_id"]
+    host.step("prepare")
+    for name in (FOLDER, OTHER):
+        host.step("submit", folder=name)
+    host.engine(host.requests[0])
+    host.step("poll", folder=FOLDER)
+    row = host.db.get("run#" + host.run_id, folder_key(OTHER))
+    host.db.put(row | {"status": "infrastructure_error"})
+    host.step("finish")
+    assert states(host) == {PLAN + FOLDER: "success", PLAN + OTHER: "error"}
+    text = host.statuses[0]["description"]
+    assert "cannot authorize a change" in text and "again" not in text
+
+
+@pytest.mark.parametrize("lost", ["answer", "end"])
+def test_unconfirmed_review_is_not_called_unpublished(host, monkeypatch, lost):
+    _, request = start(host, "pulumi plan " + FOLDER)
+    host.engine(request)
+    host.step("poll", folder=FOLDER)
+    put, answer, failed = Registry.put, host.answer, []
+
+    def no_answer(path, body=None, method=None, limit=None):
+        reply = answer(path, body, method, limit)
+        if path == "issues/7/comments":
+            raise OSError("private-answer")
+        return reply
+
+    def no_end(self, row, **kwargs):
+        if row.get("review_published") and not failed:
+            failed.append(1)
+            raise ClientError({"Error": {"Code": "ThrottlingException"}}, "PutItem")
+        return put(self, row, **kwargs)
+
+    if lost == "answer":
+        monkeypatch.setattr(host, "answer", no_answer)
+        host.step("finish")
+    else:
+        monkeypatch.setattr(Registry, "put", no_end)
+        with pytest.raises(RuntimeError):
+            host.step("finish")
+        host.step("abort")
+        assert "Planning" not in host.shown(1) and "result unknown" in host.shown(1)
+    # The review is on the PR, but the controller cannot know that.
+    assert len(host.comments) == 2 and "1 to update" in head(host.comments[1])
+    (entry,) = host.statuses
+    assert entry["state"] == "error" and "private" not in str(entry)
+    assert "Not confirmed that the full review was published" in entry["description"]
+
+
+@pytest.mark.parametrize("code,certain", [(403, True), (422, True), (502, False), (504, False)])
+def test_only_a_refusal_proves_that_nothing_was_posted(monkeypatch, code, certain):
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args):
+            pass
+
+        def getresponse(self):
+            return SimpleNamespace(status=code, read=lambda limit: b'{"message": "private-answer"}')
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(github, "HTTPSConnection", Connection)
+    with pytest.raises(github.Failure, match="^GitHub request failed$") as caught:
+        github.GitHub({"repo": "my-org/infra", "github_token": "x"}).comment(7, "text")
+    assert workflow.refused(caught.value) is certain
+
+
+def test_registry_trouble_with_a_status_is_recorded(host, monkeypatch, caplog):
+    host.overrides[FOLDER + "/Pulumi.yaml"] = "name: ["
+    covered = status.covered
+
+    def limited(db, run, identity):
+        if identity == IDENTITY:
+            raise ClientError({"Error": {"Code": "private-code"}}, "GetItem")
+        return covered(db, run, identity)
+
+    monkeypatch.setattr(status, "covered", limited)
+    run = host.run(f"pulumi plan {FOLDER},{OTHER}", "failed")
+    assert run["commit_status_failed"] is True and "notification_failed" not in run
+    assert states(host) == {PLAN + OTHER: "failure"}
+    assert f"No commit status for run {run['run_id']}: ClientError" in caplog.text
+    assert "private-code" not in caplog.text
+
+
+def test_folders_that_differ_only_by_case_keep_their_own_status(host):
+    upper, lower = "apps/Web", "apps/web"
+    target = {k: host.target[k] for k in ("project", "stack", "timeout", "apply", "destroy")}
+    host.settings["targets"] = {
+        upper: dict(target, prefix="one", review_types=[]),
+        lower: dict(target, prefix="two", review_types=[]),
+    }
+    for folder in (upper, lower):
+        for name in comments.INPUTS:
+            host.overrides[f"{folder}/{name}"] = Path(FOLDER, name).read_text()
+    host.fail.add("pulumistate/one")
+    host.run("pulumi plan " + upper, "failed")
+    host.run("pulumi plan " + lower)
+    # GitHub keeps the last status per context and ignores case.
+    kept = {entry["context"].lower(): entry["state"] for entry in host.statuses}
+    assert sorted(kept.values()) == ["failure", "success"]
+    assert kept[PLAN + lower] == "success"
+    # The documented command gives this value: printf %s apps/Web | sha256sum | cut -c1-12
+    assert states(host)[PLAN + "apps/Web#f341f0036e08"] == "failure"
 
 
 def test_refused_preview_fails_its_status(host):
@@ -310,6 +544,127 @@ def test_busy_change_names_the_holder(host, holder):
     assert host.db.get("intent#" + token)["used"] is False and not host.mutations
 
 
+def test_ended_holder_that_still_releases_needs_no_operator(host, monkeypatch):
+    change(host)
+    token = host.token()
+    owner, request = start(host, "pulumi report " + FOLDER)
+    release, seen = workflow.release, []
+
+    def slow(db, run):
+        if run["run_id"] == owner and not seen:
+            seen.append(1)
+            host.run("pulumi apply confirm " + token, "failed")
+            seen.append(host.comments[-1])
+            host.run("pulumi report " + FOLDER, "failed")
+            seen.append(host.comments[-1])
+            host.run_id = owner
+        return release(db, run)
+
+    monkeypatch.setattr(workflow, "release", slow)
+    end(host, owner, request)
+    _, confirm, read = seen
+    for text in (confirm, read):
+        assert "It has ended and is releasing that folder now" in text
+        assert "must reconcile" not in text and "uncertain" not in text
+        assert "If the folder stays busy, check that run" in text
+    assert "was not used" in confirm and "owner" not in host.db.get("stack#" + IDENTITY)
+
+
+@pytest.mark.parametrize("moment", ["used", "locked", "unread"])
+def test_second_confirmation_never_calls_an_active_one_unused(host, monkeypatch, moment):
+    prompt = change(host)
+    command = "pulumi apply confirm " + host.token()
+    second, first = (host.accept(host.hook(command))["run_id"] for _ in range(2))
+    preflight, check, raced = workflow.preflight, workflow.check_mutation, []
+
+    def second_step():
+        host.run_id = second
+        host.step("prepare")
+        host.run_id = first
+
+    def racing(git, run):
+        found = preflight(git, run)
+        if run["run_id"] == second and moment != "locked":
+            # The first run takes the lock and the token after the second one read it as unused.
+            host.run_id = first
+            raced.append(host.step("prepare")["wait"])
+            host.run_id = second
+            if moment == "unread":
+                unread(monkeypatch, lambda pk, sk: pk.startswith(("intent#", "run#" + first)))
+        return found
+
+    def locked(*args):
+        if moment == "locked" and not raced:
+            raced.append(1)
+            second_step()
+        return check(*args)
+
+    monkeypatch.setattr(workflow, "preflight", racing)
+    monkeypatch.setattr(workflow, "check_mutation", locked)
+    host.run_id = first
+    if moment == "locked":
+        host.step("prepare")
+    else:
+        second_step()
+    (text,) = host.comments[prompt:]
+    assert "was not used" not in text and raced
+    if moment == "used":
+        assert "Token already used. Do not resubmit." in text and "Nothing was changed" not in text
+    elif moment == "locked":
+        assert "Do not confirm again" in text and "Nothing was changed" not in text
+    else:
+        assert "another one can have" in text
+    assert host.db.table.get_item(Key={"pk": "intent#" + command[-8:], "sk": "meta"})["Item"]["used"]
+
+
+def test_all_problems_of_a_folder_are_named_at_once(host):
+    host.overrides[FOLDER + "/Pulumi.yaml"] = "name: demo\nprivate-value: [\n"
+    host.overrides[FOLDER + "/.openci_pulumi/config.yaml"] = "apply: private-1\ndestroy: private-2"
+    host.run("pulumi plan " + FOLDER, "failed")
+    text = host.comments[-1]
+    assert "3 problems were found in the selected folder" in text
+    for gate in ("apply", "destroy"):
+        assert f"Invalid folder gate `{gate}` in `{FOLDER}/.openci_pulumi/config.yaml`" in text
+    assert re.search(rf"- `{FOLDER}` Invalid YAML in `{FOLDER}/Pulumi.yaml` at line \d+\.", text)
+    assert "shows only its first error" in text
+    assert "private" not in text and "private" not in str(host.db.table.scan())
+    assert host.statuses[0]["description"].startswith("Not previewed: 3 problems. Invalid folder gate")
+    assert not host.requests
+
+
+def test_known_problem_survives_a_lost_read_of_the_next_file(host, monkeypatch):
+    host.overrides[FOLDER + "/.openci_pulumi/config.yaml"] = "apply: 1"
+    answer = host.answer
+
+    def limited(path, body=None, method=None, limit=None):
+        if path.startswith(f"contents/{FOLDER}/Pulumi.yaml"):
+            raise OSError("private-answer")
+        return answer(path, body, method, limit)
+
+    monkeypatch.setattr(host, "answer", limited)
+    run = host.run("pulumi plan " + FOLDER, "failed")
+    text = host.comments[-1]
+    assert len(run["reasons"]) == 2 and "Invalid folder gate `apply`" in text
+    assert f"Cannot read `{FOLDER}/Pulumi.yaml` at this commit" in text and "private" not in text
+
+
+def test_every_problem_of_the_largest_request_fits(host):
+    names = [f"{n:02d}" + "x" * 190 for n in range(20)]
+    target = {k: host.target[k] for k in ("project", "stack", "timeout")}
+    host.settings["targets"] = {name: dict(target, prefix="p" + name[:2]) for name in names}
+    for name in names:
+        host.overrides[name + "/.openci_pulumi/config.yaml"] = "apply: 1\ndestroy: 1"
+        host.overrides[name + "/Pulumi.yaml"] = "name: other"
+        host.overrides[name + "/__main__.py"] = ""
+    host.head = host.source_sha = SHA
+    host.run_id = host.accept(host.api(folders=names))["run_id"]
+    host.step("prepare")
+    run = host.db.get("run#" + host.run_id)
+    assert len(run["reasons"]) == 60 and "20 of 20 selected folders cannot run" in run["reason"]
+    text = comments.summary(run | {"actor": "ci-service"}, [], host.settings)
+    assert len(text) < github.COMMENT_LIMIT and all(text.count(f"- `{name}` ") == 3 for name in names)
+
+
 def test_every_broken_folder_is_named_without_its_content(host):
     host.overrides[FOLDER + "/Pulumi.yaml"] = "name: demo\nprivate-value: [\n"
     host.overrides[OTHER + "/.openci_pulumi/config.yaml"] = "private-gate: 1"
@@ -356,6 +711,30 @@ def test_used_confirmation_without_a_change_says_how_to_ask_again(host, cause):
     else:
         assert f"Run `pulumi plan {FOLDER}` and review it. Then `pulumi apply {FOLDER}`" in text
     assert not host.mutations
+
+
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("reason", ["stack locked", "state changed", "Pulumi update failed"])
+def test_failed_change_says_that_its_confirmation_is_gone(host, monkeypatch, reason, closed):
+    prompt = change(host)
+    token = host.token()
+    run_id, request = start(host, "pulumi apply confirm " + token)
+    monkeypatch.setattr(host, "execute", lambda *a: (1, MARKER + json.dumps({"error": reason})))
+    host.settings["enable_apply"] = not closed
+    end(host, run_id, request)
+    text = host.shown(prompt)
+    advice = text.split("**Next:** ")[1].split("\n")[0]
+    assert advice.count("This confirmation was used.") == 1
+    # The worker uses the lock label for a read after the update too. Only the other one is proof.
+    assert ("**Nothing was changed by this run.**" in text) is (reason == "state changed")
+    assert ("does not prove that nothing changed" in text) is (reason == "stack locked")
+    again = f"`pulumi apply {FOLDER}` gives you a new confirmation"
+    assert (again in advice) is (reason != "Pulumi update failed" and not closed)
+    if closed and reason != "Pulumi update failed":
+        assert "`enable_apply` is off" in advice
+    if reason == "stack locked":
+        assert "Do not resubmit or clear locks" in advice
+        assert closed or advice.index("operator has settled it") < advice.index(again)
 
 
 def test_engine_failure_says_what_is_left_out(host):
@@ -452,3 +831,106 @@ def test_notice_trouble_never_changes_a_preview(host, monkeypatch):
     run = host.run("pulumi plan pipeline demo")
     assert run["review_published"] and "notification_failed" not in run
     assert host.db.get(run["pk"], folder_key(FOLDER))["status"] == "succeeded"
+
+
+@pytest.mark.parametrize("source", ["comment", "push"])
+def test_notice_retires_when_the_preview_that_held_the_folder_ends(host, source):
+    event = host.hook("pulumi plan " + FOLDER)
+    if source == "push":
+        host.settings["auto_plan"] = True
+        host.files = [dict(filename=FOLDER + "/__main__.py", status="modified")]
+        event = host.push()
+    owner, request = start(host, event)
+    host.now += 2
+    host.run("pulumi plan " + FOLDER, "failed")
+    notice = len(host.comments)
+    end(host, owner, request)
+    text = host.shown(notice)
+    assert "was skipped" in text and "later preview" not in text and "has now ended" in text
+    assert f"[See its result]({host.comment_url(len(host.comments))})" in text
+
+
+@pytest.mark.parametrize("holder", ["older commit", "report", "destroy preview"])
+def test_notice_stays_when_its_holder_answers_something_else(host, holder):
+    verb = {"report": "report", "destroy preview": "plan --destroy"}.get(holder, "plan")
+    owner, request = start(host, f"pulumi {verb} {FOLDER}")
+    if holder == "older commit":
+        host.head = host.source_sha = "b" * 40
+    host.now += 2
+    host.run("pulumi plan " + FOLDER, "failed")
+    notice = len(host.comments)
+    end(host, owner, request)
+    assert host.shown(notice) == host.comments[notice - 1]
+    host.now += 2
+    host.run("pulumi plan " + FOLDER)
+    assert "A later preview has run" in host.shown(notice)
+
+
+def test_notice_retires_if_its_holder_ended_before_it_was_saved(host, monkeypatch):
+    owner, request = start(host, "pulumi plan " + FOLDER)
+    remember, saved = notices.remember, []
+
+    def late(db, run, number):
+        skipped = host.run_id
+        end(host, owner, request)
+        host.run_id = skipped
+        saved.append(number)
+        remember(db, run, number)
+
+    monkeypatch.setattr(notices, "remember", late)
+    host.run("pulumi plan " + FOLDER, "failed")
+    assert "was skipped" in host.shown(saved[0]) and "has now ended" in host.shown(saved[0])
+
+
+def busy_notices(host, count):
+    owner, request = start(host, "pulumi report " + FOLDER)
+    numbers = []
+    for _ in range(count):
+        host.run("pulumi plan " + FOLDER, "failed")
+        numbers.append(len(host.comments))
+    end(host, owner, request)
+    return numbers
+
+
+def test_one_refused_notice_keeps_no_other_back(host, monkeypatch):
+    first, second = busy_notices(host, 2)
+    with monkeypatch.context() as patch:
+        github_calls(host, patch, lambda path, method: path == f"issues/comments/{first}")
+        host.now += 2
+        host.run("pulumi plan " + FOLDER)
+    result = f"[See its result]({host.comment_url(len(host.comments))})"
+    assert result in host.shown(second) and host.shown(first) == host.comments[first - 1]
+    # The next preview tries the missing one again and keeps its first result.
+    host.touched.clear()
+    host.now += 2
+    host.run("pulumi plan " + FOLDER)
+    assert result in host.shown(first) and second not in host.touched
+
+
+def test_notice_that_never_changes_is_given_up(host, monkeypatch):
+    (notice,) = busy_notices(host, 1)
+    tried = []
+    github_calls(
+        host,
+        monkeypatch,
+        lambda path, method: path == f"issues/comments/{notice}" and not tried.append(1),
+    )
+    for _ in range(notices.TRIES + 2):
+        host.now += 2
+        host.run("pulumi plan " + FOLDER)
+    assert len(tried) == notices.TRIES
+    assert not host.db.get("busy#demo#my-org/infra#7")["notices"]
+
+
+def test_refused_edit_of_the_unchanged_notice_is_tried_again(host, monkeypatch):
+    host.settings["auto_plan"] = True
+    host.files = [dict(filename="README.md", status="modified")]
+    host.run(host.push())
+    notice = len(host.comments)
+    with monkeypatch.context() as patch:
+        github_calls(host, patch, lambda path, method: path == f"issues/comments/{notice}")
+        host.run("pulumi plan " + FOLDER)
+    assert "no registered project changed" in host.shown(notice)
+    host.run("pulumi plan " + FOLDER)
+    assert "A later preview of this pull request has run" in host.shown(notice)
+    assert host.db.get("skip#demo#my-org/infra#7")["retired"] is True

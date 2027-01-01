@@ -32,7 +32,7 @@ function notices(r){
     const more=r.removed_count-r.removed_folders.length
     list.push(['triangle-alert',removedLabel(r),`${r.skipped?'Nothing ran. No other registered project changed. ':''}Not previewed: ${r.removed_folders.map(name=>`<code>${esc(name)}</code>`).join(', ')}${more?` and ${more} more`:''}. Nothing was destroyed. Any stacks and resources they have still exist, and the removal does not require a destroy. Only if you no longer want them, destroy them from a commit that still has the project.`])
   }
-  if(r.commit_status_failed)list.push(['info','Commit status not posted','GitHub did not take the result for the merge box. The result comment, the gates and this run are not affected. Check that the GitHub token can write commit statuses.'])
+  if(r.commit_status_failed)list.push(['info','Commit status not posted','At least one result for the merge box is missing. An earlier one for the same commit can still show there. The result comment, the gates and this run are not affected. Check that the GitHub token can write commit statuses. If it can, the controller log names the kind of error.'])
   const unread=unreadHistory(r)
   if(unread.length)list.push(['triangle-alert','Earlier applies could not be read',`Another PR that is not merged may have applied to ${unread.map(name=>`<code>${esc(name)}</code>`).join(', ')}. A new preview checks again. This notice blocks nothing.`])
   return list.map(([icon,title,text])=>`<div class="banner ${icon==='triangle-alert'?'warn':'neutral'}">${ico(icon,20)}<div><h2>${title}</h2><p>${text}</p></div></div>`).join('')

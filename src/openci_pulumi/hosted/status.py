@@ -3,9 +3,12 @@
 A status only reports. No gate reads it, and a token that cannot write it changes nothing else.
 """
 
+import hashlib
 import logging
 import time
 from http.client import HTTPException
+
+from botocore.exceptions import BotoCoreError, ClientError
 
 from ..results import Failure
 from . import comments
@@ -16,7 +19,14 @@ SECONDS = 60  # Stop early if GitHub is slow. The result and the locks are alrea
 
 
 def context(action, folder):
-    return f"openci-pulumi/{KINDS[action]}/{folder}"
+    """Name one folder. GitHub ignores case in a context, but `apps/Web` and `apps/web` differ.
+
+    So a name with capitals also carries its own hash. No folder name can contain a `#`.
+    """
+    name = f"openci-pulumi/{KINDS[action]}/{folder}"
+    if folder == folder.lower():
+        return name
+    return f"{name}#{hashlib.sha256(folder.encode()).hexdigest()[:12]}"
 
 
 def short(text):
@@ -44,18 +54,31 @@ def covered(db, run, identity):
 
 
 def verdict(run, name, row, reviewed):
-    """Return the state and description of one folder. Only a fully published preview is a success."""
+    """Return the state and description of one folder. Only a fully published preview is a success.
+
+    An interrupted run proves nothing as a whole, so none of its folders is green. A folder that
+    failed by itself takes nothing from the others.
+    """
     if row is None:
         state = "error" if run["status"] == "infrastructure_error" else "failure"
         own = [text for text in run.get("reasons", []) if text.startswith(f"`{name}` ")]
         reason = own[0].split(" ", 1)[1] if own else run.get("reason")
+        if len(own) > 1:
+            reason = f"{len(own)} problems. {reason}"
         return state, f"Not previewed: {reason or 'the run stopped before it started'}"
     text = comments.state(row)[2]
     if row.get("outcome") == "previewed" and row["status"] == "succeeded":
-        if not reviewed:
-            return "error", f"Full review not published. {text}"
+        doubts = []
+        if run.get("reason") == comments.INTERRUPTED:
+            doubts.append("Run interrupted. Check it before a new preview.")
+        if reviewed is None:
+            doubts.append("Not confirmed that the full review was published.")
+        elif not reviewed:
+            doubts.append("Full review not published.")
+        if doubts:
+            return "error", " ".join([*doubts, text])
         if run["status"] != "succeeded":
-            text = f"Previewed, but the run is incomplete. Preview again before a change. {text}"
+            text = f"Previewed, but the run is incomplete and cannot authorize a change. {text}"
         return "success", text
     return ("failure" if row["status"] == "failed" else "error"), f"Preview {text}"
 
@@ -71,10 +94,18 @@ def publish(db, git, run, rows, reviewed, url=None):
     accepted, end = True, time.monotonic() + SECONDS
     for name in run.get("jobs") or run.get("selection") or run.get("folders") or []:
         target = git.settings["targets"].get(name)
-        if not target or (name not in found and covered(db, run, target["identity"])):
+        if not target:
             continue
         if time.monotonic() > end:
             return False
+        try:
+            if name not in found and covered(db, run, target["identity"]):
+                continue
+        except (BotoCoreError, ClientError) as exc:
+            # Without this answer a red status could replace a valid green one.
+            logging.warning("No commit status for run %s: %s", run["run_id"], type(exc).__name__)
+            accepted = False
+            continue
         state, text = verdict(run, name, found.get(name), reviewed)
         body = dict(state=state, context=context(run["action"], name), description=short(text))
         try:

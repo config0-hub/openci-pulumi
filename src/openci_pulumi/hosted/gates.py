@@ -231,6 +231,8 @@ def asked(db, run):
     """Return the request and its comment, only for the one run that consumed the token."""
     if "confirm" not in run:
         return None
+    if "request" in run:
+        return run["request"]  # Saved by this run right after it consumed the token.
     try:
         intent = db.get("intent#" + run["confirm"])
         if not intent or intent.get("consumer") != run["run_id"]:
@@ -238,7 +240,10 @@ def asked(db, run):
         found = db.get("run#" + intent["intent_run_id"], "prompt")
     except (BotoCoreError, ClientError):
         return None  # A lost read only moves the result to a new comment.
-    return intent | {k: found[k] for k in ("comment_id", "reviewed")} if found else None
+    if not found:
+        return None
+    kept = {k: intent[k] for k in comments.RECORDED if k in intent}
+    return kept | {k: found[k] for k in ("comment_id", "reviewed")}
 
 
 def authorize(db, run, intent, checked, target, consume):
