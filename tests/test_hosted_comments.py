@@ -135,14 +135,13 @@ def test_failed_change_stays_in_its_comment(host):
     assert "Nothing was changed" not in text and len(host.comments) == prompt
 
 
-def test_deleted_prompt_gets_a_new_comment(host, monkeypatch):
+def test_deleted_prompt_gets_one_new_comment(host, monkeypatch):
     prompt = change(host)
     github_calls(host, monkeypatch, lambda path, method: path == f"issues/comments/{prompt}")
     run = host.run("pulumi apply confirm " + host.token())
-    assert "notification_failed" not in run and len(host.comments) == prompt + 2
+    assert "notification_failed" not in run and len(host.comments) == prompt + 1
     assert "accepted" in host.comments[prompt]
-    assert head(host.comments[-1]) == f"## ✅ Pulumi apply of `{FOLDER}` finished"
-    assert f"#issuecomment-{prompt + 2}" in host.shown(prompt + 1)
+    assert head(host.shown(prompt + 1)) == f"## ✅ Pulumi apply of `{FOLDER}` finished"
 
 
 def test_request_from_before_the_upgrade_still_works(host):
@@ -151,7 +150,15 @@ def test_request_from_before_the_upgrade_still_works(host):
     host.db.table.delete_item(Key={"pk": "run#" + request, "sk": "prompt"})
     host.run("pulumi apply confirm " + host.token())
     assert host.shown(prompt) == host.comments[prompt - 1]
-    assert "finished" in head(host.comments[-1]) and len(host.comments) == prompt + 2
+    assert "finished" in head(host.shown(prompt + 1)) and len(host.comments) == prompt + 1
+
+
+def test_result_is_posted_when_no_earlier_comment_can_change(host, monkeypatch):
+    prompt = change(host)
+    github_calls(host, monkeypatch, lambda path, method: method == "PATCH")
+    run = host.run("pulumi apply confirm " + host.token())
+    assert "notification_failed" not in run and len(host.comments) == prompt + 2
+    assert head(host.comments[-1]) == f"## ✅ Pulumi apply of `{FOLDER}` finished"
 
 
 def test_refused_confirmations_never_touch_the_comment(host):
@@ -251,8 +258,10 @@ def test_refused_preview_fails_its_status(host):
     assert host.statuses[0]["description"].startswith("Not previewed: Invalid folder gate apply in")
     # A folder that is not registered gets no context that nothing could ever turn green.
     host.statuses.clear()
-    host.run("pulumi plan examples/unknown", "failed")
-    assert not host.statuses
+    host.run("pulumi plan examples/unknown," + FOLDER, "failed")
+    assert [entry["context"] for entry in host.statuses] == [PLAN + FOLDER]
+    text = host.comments[-1]
+    assert "Unregistered folder `examples/unknown`." in text and "Check the spelling" in text
 
 
 def test_late_failure_keeps_the_status_of_a_valid_preview(host):
@@ -311,6 +320,42 @@ def test_every_broken_folder_is_named_without_its_content(host):
     assert f"Invalid gates in `{OTHER}/.openci_pulumi/config.yaml`" in text
     assert "private" not in text and "private" not in str(host.db.table.scan())
     assert "run `pulumi plan pipeline demo`" in text and not host.requests
+
+
+def test_a_file_that_github_did_not_return_is_not_called_broken(host, monkeypatch):
+    name = FOLDER + "/Pulumi.yaml"
+    with monkeypatch.context() as patch:
+        github_calls(host, patch, lambda path, method: path.startswith("contents/" + name))
+        host.run("pulumi plan " + FOLDER, "failed")
+    text = host.comments[-1]
+    assert f"Cannot read `{name}` at this commit" in text and "GitHub did not return it" in text
+    assert "Correct the named files" not in text and f"Then run `pulumi plan {FOLDER}`" in text
+
+
+@pytest.mark.parametrize("cause", ["registration", "permission", "closed", "gate"])
+def test_used_confirmation_without_a_change_says_how_to_ask_again(host, cause):
+    prompt = change(host)
+    host.run_id = host.accept(host.hook("pulumi apply confirm " + host.token()))["run_id"]
+    host.now += host.step("prepare")["wait"]
+    if cause == "registration":
+        host.settings["operators"].append("second-operator")
+        host.settings["targets"][FOLDER]["prefix"] = "moved"
+    elif cause == "permission":
+        host.permission = "read"
+    elif cause == "closed":
+        host.pr_state = "closed"
+    else:
+        host.permission = "read"
+        host.settings["enable_apply"] = False
+    assert not host.step("submit", folder=FOLDER)["pending"]
+    host.step("finish")
+    text = host.shown(prompt)
+    assert "This confirmation was used." in text and "**Nothing was changed by this run.**" in text
+    if cause == "gate":
+        assert "`enable_apply` is off" in text and "`pulumi apply" not in text
+    else:
+        assert f"Run `pulumi plan {FOLDER}` and review it. Then `pulumi apply {FOLDER}`" in text
+    assert not host.mutations
 
 
 def test_engine_failure_says_what_is_left_out(host):

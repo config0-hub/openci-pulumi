@@ -166,9 +166,19 @@ def bound(git, run):
 
 
 def publish(db, git, run, text, intent=None):
-    """Put a result on the PR once. A confirmed change reports in the comment that asked for it."""
+    """Put a result on the PR once. A confirmed change reports in the comment that asked for it.
+
+    Without that comment, the progress reply of the same run becomes the result.
+    """
     if intent and (reply := replace_prompt(git, intent, text)) is not None:
         return {"id": intent["comment_id"], **reply}
+    if "confirm" in run:
+        try:
+            number = (db.get(run["pk"], "progress") or {}).get("comment_id")
+            if number and number != (intent or {}).get("comment_id"):
+                return {"id": number, **(git.edit(number, text) or {})}
+        except (Failure, HTTPException, OSError, ValueError, BotoCoreError, ClientError):
+            pass  # Post it instead.
     return git.comment(run["notification_target"]["pr_number"], text)
 
 
@@ -257,7 +267,8 @@ def prepare(db, git, run):
             db.put(run)
             return {"run_id": run["run_id"], "folders": [], "wait": 0}
     names, checkpoint = gates.selection(git, run, intent)
-    require(all(name in git.settings["targets"] for name in names), "Unregistered folder")
+    unknown = ", ".join(f"`{name}`" for name in names if name not in git.settings["targets"])
+    require(not unknown, f"Unregistered folder {unknown}")
     identities = {name: git.settings["targets"][name]["identity"] for name in names}
     require(len(set(identities.values())) == len(names), "Repeated target")
     run.update(status="running", selection=names, checkpoint=checkpoint, identities=identities)

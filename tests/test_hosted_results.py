@@ -174,7 +174,7 @@ def test_progress_becomes_final_without_a_second_post(host):
 
 
 def lose_result(host, monkeypatch):
-    """The prompt is gone and GitHub refuses the result. Only the progress comment works."""
+    """The prompt is gone and GitHub refuses the result. Only the progress note works."""
     prompt, post, edit = len(host.comments), github.GitHub.comment, github.GitHub.edit
 
     def refuse_result(self, pr, text):
@@ -183,7 +183,7 @@ def lose_result(host, monkeypatch):
         return post(self, pr, text)
 
     def refuse_prompt(self, number, text):
-        if number == prompt:
+        if number == prompt or ("accepted" not in text and text.startswith("##")):
             raise OSError("private-value")
         return edit(self, number, text)
 

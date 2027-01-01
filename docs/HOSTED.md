@@ -430,13 +430,13 @@ request gets its own comment, so earlier changes stay on the PR as history.
 
 * GitHub sends no notification for an edit, and no `created` webhook event. Look at the
   comment or the console for the result.
-* If the comment was deleted or GitHub refuses the edit twice, the controller posts the
-  progress and the result as new comments.
+* If the comment was deleted or GitHub refuses the edit twice, the run gets one new comment
+  for its progress and result. Only if that one cannot change either, the result is posted again.
 * A rejected, repeated or expired confirmation gets its own reply. It never changes the
   comment of the request.
 * If the comment stops changing, for example because an operator stopped the run, check the
   run in the registry. The comment alone never proves that nothing is running.
-* Requests from before this version get a new comment for their result, as before.
+* A request from before this version stays as it is. Its run gets one new comment.
 
 ### What the review means
 
@@ -547,7 +547,9 @@ the kind of error.
 Before you require a context in branch protection:
 
 * Folders without a preview get no status. This includes skipped automatic previews, removed
-  projects, drift checks, reports, API runs, applies and destroys. A PR that never previews
+  projects, drift checks, reports, API runs, applies and destroys. A run that is refused
+  before its folders are known has none either, such as an unreadable pipeline file or more
+  than 20 changed projects. A PR that never previews
   the folder then waits forever on a required context. Require only folders that every PR
   previews, or comment the plan command on the PR.
 * There is no pending state, because a stopped controller could not end it. A missing status

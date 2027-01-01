@@ -33,7 +33,7 @@ REMOVED_LIMIT = 20
 # Room for the headings and omission counts around the optional entries of a compact result.
 COMPACT_MARGIN = 2000
 FAILED, DESTRUCTIVE, CHANGED, UNCHANGED = range(4)
-# What an operator checks for each published failure category.
+# What to check for each published failure category or refusal, by how its reason starts.
 CAUSES = {
     "access denied": "Check the permissions, resource policies and key grants of the registered role.",
     "stack not found": "Check that the stack is initialized in the registered backend prefix and that "
@@ -41,6 +41,14 @@ CAUSES = {
     "incomplete state": "Check the stack for pending operations, failed initialization and unfinished "
     "deletions. An operator must reconcile them first.",
     "wrong session": "Check the registered roles and the account they belong to.",
+    "Unregistered folder": "Check the spelling. Only an operator can add a folder to the registration.",
+    "Registration changed": "An operator changed the registration while this run was starting.",
+    "Target changed": "An operator changed the registration while this run was starting.",
+    "Repeated target": "Two selected folders share one target. Ask an operator to check the registration.",
+    "Write access required": "Ask a repository admin for write access.",
+    "Unauthorized operator": "Ask an operator to register this account.",
+    "Closed PR": "Reopen the pull request first.",
+    "Invalid checkpoint": "Use a step number from the current pipeline preview.",
     "Bootstrap failed": "Check that the job can download the pinned packages and has enough disk space.",
 }
 CATEGORY_ONLY = (
@@ -394,11 +402,8 @@ def guidance(run, rows, settings=None):
         if len(rows) > 1:
             return f"Preview fewer folders in one command, such as `{plan} {rows[0]['folder']}`."
         return f"Split this change into smaller ones, then run `{plan_command(action, run)}`."
-    if run.get("reasons"):
-        return (
-            "Check the named files at this commit. After a push that corrects them, "
-            f"run `{again(run, selection)}`."
-        )
+    if advice := file_advice(run):
+        return f"{advice} Then run `{again(run, selection)}`."
     lock_issue = reasons & {"stack locked", "Lock lost"}
     if run["status"] == "infrastructure_error" and not lock_issue:
         errors = [row for row in rows if row["status"] == "infrastructure_error"]
@@ -457,6 +462,8 @@ def guidance(run, rows, settings=None):
         request = f"Get that approval, then run `{request_command(action, selection)}`."
         return f"This confirmation was used. {closed or request}"
     causes = {}
+    if not rows and (advice := known(run.get("reason"))):
+        causes[advice] = []
     for row in rows:
         if advice := cause(run, row):
             causes.setdefault(advice, []).append(f"`{row['folder']}`")
@@ -468,8 +475,15 @@ def guidance(run, rows, settings=None):
         text = "".join(f"\n- {', '.join(names)}: {advice}" for advice, names in causes.items()) + "\n\n"
     if action not in GRACE:
         return f"{text}Then run `{again(run, selection)}`." if causes else ""
+    if confirmed(run) and untouched(run, rows):
+        closed = gates_closed(run, run.get("selection", []), settings)[1]
+        request = (
+            f"Run `{plan_command(action, selection)}` and review it. "
+            f"Then `{request_command(action, selection)}` gives you a new confirmation."
+        )
+        return f"{text}This confirmation was used. {closed or request}"
     if not rows or untouched(run, rows):
-        return text.strip()
+        return f"{text}Then repeat the command." if text else ""
     return f"{text}Check for partial changes and reconcile state before a new preview."
 
 
@@ -484,7 +498,33 @@ def cause(run, row):
         )
     if reason in ("Engine job failed", "Pulumi job failed", *FINALIZER_ERRORS):
         return "Check the engine job, pinned dependencies and stack setup privately."
-    return CAUSES.get(reason, "")
+    return known(reason)
+
+
+def known(reason):
+    """Return the advice for a fixed reason. Some reasons end with the names they apply to."""
+    return next((text for start, text in CAUSES.items() if str(reason).startswith(start)), "")
+
+
+def file_advice(run):
+    """Tell apart what a push corrects, what GitHub did not return and what an operator changed."""
+    reasons = run.get("reasons") or [run.get("reason") or ""]
+    if "reasons" not in run and not reasons[0].startswith(
+        ("Cannot read pipeline `", "Pipeline `", "Invalid YAML in `")
+    ):
+        return ""
+    unread = [text for text in reasons if "Cannot read " in text]
+    changed = [text for text in reasons if text.endswith("Target changed")]
+    parts = []
+    if len(unread) + len(changed) < len(reasons):
+        parts.append("Correct the named files and push.")
+    if unread:
+        parts.append(
+            "Push a file that is missing at this commit. If it exists, GitHub did not return it this time."
+        )
+    if changed:
+        parts.append(CAUSES["Target changed"])
+    return " ".join(parts)
 
 
 def holder(run):
