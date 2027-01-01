@@ -59,6 +59,10 @@ INTERRUPTED = "Workflow interrupted. An engine job may still be running"
 # The job reports this one for the export after an update too. So it does not prove an early end.
 LOCKED = "stack locked"
 USED = "This confirmation was used."
+UNFOLLOWED = (
+    "**This notice will not change.** Too many skipped previews of this pull request still wait for a "
+    "result. A later result gets its own comment here."
+)
 USED_TOKEN = "Token already used. Do not resubmit. Check the previous run"
 DOING = {
     "plan": "Planning",
@@ -976,8 +980,18 @@ def unchanged(commit, url):
     )
 
 
-def answered(entry):
-    """Replace a skip notice once every folder has a result. Never say that a skipped pipeline ran."""
+def answered(entry, link):
+    """Replace a skip notice once every folder has a result. Never say that a skipped pipeline ran.
+
+    The link only needs the number of a result's comment at its end.
+    """
+
+    def see(result):
+        return see_result(f"{link}{result['comment']}" if "comment" in result else None)
+
+    def source(result):
+        return result.get("comment"), result.get("run")
+
     results = {folder["name"]: folder["result"] for folder in entry["folders"]}
     pipeline = entry.get("pipeline")
     what = ", ".join(f"`{name}`" for name in results)
@@ -985,17 +999,17 @@ def answered(entry):
         what = f"pipeline `{pipeline}` ({what})"
     text = f"⏭️ The preview of {what} at `{entry['commit_hash'][:7]}` was skipped. "
     result = next(iter(results.values()))
-    separate = any(other["run_id"] != result["run_id"] for other in results.values())
+    separate = any(source(other) != source(result) for other in results.values())
     if separate:
         text += "Each folder now has a result from another preview.\n\n"
-        text += "\n".join(f"- `{name}` {see_result(r.get('url'))}" for name, r in results.items())
+        text += "\n".join(f"- `{name}` {see(r)}" for name, r in results.items())
     else:
         text += (
             "The preview of the same commit that was running then has now ended. "
             if result.get("held")
             else "A later preview has run. "
         )
-        text += see_result(result.get("url"))
+        text += see(result)
     if pipeline and (separate or not result.get("pipeline")):
         text += (
             "\n\nThe pipeline itself was not previewed, so these results cannot authorize its steps."

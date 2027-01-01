@@ -89,6 +89,9 @@ version, lost edits, failed registry reads and an interrupted run. They also cov
 token without that permission, lost answers, folder names that differ only by case, two comments with one
 confirmation, closed gates and retired skip notices with refused edits. They let previews of one folder
 overlap while a status, a progress edit or a notice is on its way, after normal and interrupted runs.
+A busy refusal meets failed, incomplete, interrupted and denied previews in both orders. Registry writes
+at the DynamoDB limit cover 50 notices with 20 of the longest folder names, a full row and edits that run
+out of time.
 Recovery tests cover applies that failed early, partly or without an answer, unreadable apply history,
 lost lock races, closed pipeline gates and interrupted runs. Automatic preview tests sign `opened` and `synchronize` events
 and follow them through ingress, registry, the sealed job and the PR result. They

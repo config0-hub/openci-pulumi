@@ -541,7 +541,13 @@ Commit `aaaaaaa`. Requested by ci-service.
 * The notice that no registered project changed gets the same note after any later preview, also if
   that preview ended first. A notice about removed projects stays.
 * If GitHub refuses such an edit, the next preview of the PR tries it again. A notice about a busy
-  folder gets five tries in all. Other notices change anyway.
+  folder gets five tries in all. Other notices change anyway. If the controller runs out of time
+  before it tries a notice, that does not count as a try. The next preview goes on with the rest.
+* All skipped previews of one PR that wait for a result share one registry row, and DynamoDB stores at
+  most 400 KB in a row. That is enough for more than 1,000 skipped previews of one folder with a short
+  name, or for at least 50 with 20 folder names of 192 characters each. In a full row the earlier
+  notices stay and still get their results. The next one says **This notice will not change**. Its
+  command stays valid. Room returns when a preview answers earlier notices.
 * An apply or destroy result names who requested and who confirmed it. If the
   confirmation was rejected, for example because its token was used or expired, the result
   says **Confirmation attempted by** instead. It names the requester only if known.
@@ -598,6 +604,10 @@ Before you require a context in branch protection:
   of the base branch or of live resources does not turn a green status red.
 * If a later request for the same commit is refused, a published preview that is still the
   latest of its folder keeps its status.
+* If the refusal is **Target busy**, the status of the run that held the folder also stays, and so does
+  the one of the latest preview of that folder. This includes failed, incomplete and interrupted
+  previews, whichever run reports first. The refusal is reported only if those runs report no status.
+  The result of the refused run still says that it was skipped.
 * A preview releases its folders before it reports, so a later preview of the same commit can end
   first. The status of the preview that took the folder last stays, for each folder on its own. An
   older run that reports afterwards changes nothing, also if it was interrupted. If both report at
@@ -724,12 +734,13 @@ Use consistent reads for the actual run and folder rows.
   `shown_removed` belongs to the text, and `removed_folders` lists what a sent comment told.
   `retired` marks a notice that a later preview replaced. The
   `busy#<trigger_id>#<repo>#<pr>/meta` row lists skipped previews under `notices`, also for 90 days.
-  Each of their `folders` names the run that was the `holder` until it has a `result`. `tries` counts
-  the edits of a notice whose folders all have one. `reserved` lists skipped previews whose notice
+  Each of their `folders` names the run that was the `holder` until it has a `result`. That holds the
+  number of the PR `comment`, or the start of the `run` ID if the link is unknown. `tries` counts the
+  edits of a notice whose folders all have a result. `reserved` lists skipped previews whose notice
   is not saved yet, and `latest` names the latest plan that ended on the PR.
 * `status#<trigger_id>#<repo>#<commit>#<context>/meta` holds the latest commit status of one folder
-  for 90 days: its `body`, the `run_id` and the `order` of the preview that it came from. No gate reads
-  it.
+  for 90 days: its `body`, the `run_id` and the `order` of the preview that it came from. A busy refusal
+  lists under `yields_to` the runs whose status replaces it. No gate reads it.
 * API acceptance writes the key reservation and run metadata together. The
   original deterministic request key now holds `api_run_id`. Earlier runs at
   that key remain replayable until expiry. Use the returned run ID for lookups.

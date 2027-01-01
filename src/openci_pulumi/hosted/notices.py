@@ -5,6 +5,7 @@ notice looks for that result. A notice that warns of a removed project stays as 
 can change a run.
 """
 
+import json
 import logging
 import time
 from http.client import HTTPException
@@ -15,12 +16,13 @@ from ..results import Failure
 from . import comments
 from .registry import folder_key
 
-KEPT = 25  # With 20 long folder names each, they still fit in one registry row.
+# DynamoDB refuses an item above 400 KB, which is 409,600 bytes. The rest is for the other fields.
+ROOM = 400_000
 RESERVED = (
     10  # Runs between their refusal and their notice. A crashed one stays until others push it out.
 )
 TRIES = 5  # Each later preview tries a refused edit once more. A deleted comment never answers.
-SECONDS = 60  # Stop early if GitHub is slow. The rest waits for the next preview.
+SECONDS = 60  # Stop early if GitHub is slow. The rest waits for the next preview and loses no try.
 
 
 def skip_key(run):
@@ -29,6 +31,24 @@ def skip_key(run):
 
 def busy_key(run):
     return "busy#" + skip_key(run).partition("#")[2]
+
+
+def space(entry):
+    """Return the most bytes that this notice can ever need, whatever results it still gets.
+
+    A result takes the place of the holder and is never longer. JSON is longer than what DynamoDB
+    counts, because each key, text and number has more around it.
+    """
+    folders = [
+        {"name": f["name"], "order": f.get("order", 0), "holder": "0" * 64} for f in entry["folders"]
+    ]
+    whole = {**entry, "folders": folders, "comment_id": 10**12, "status": "failed", "tries": TRIES + 1}
+    return len(json.dumps(whole)) + 2
+
+
+def fits(row):
+    """Tell whether every notice of this row can still get its results."""
+    return sum(space(e) for key in ("reserved", "notices") for e in row.get(key, [])) <= ROOM
 
 
 def reserve(db, run, owner):
@@ -54,7 +74,7 @@ def reserve(db, run, owner):
 
         def add(row):
             row["reserved"] = [*row.get("reserved", []), waiting(run)][-RESERVED:]
-            return True
+            return True if fits(row) else None
 
         db.change(busy_key(run), add)
     except (BotoCoreError, ClientError):
@@ -72,19 +92,22 @@ def waiting(run):
 
 
 def remember(db, run, number):
-    """Save the comment of the notice, with the results that were posted since the refusal."""
+    """Save the comment of the notice, with the results that were posted since the refusal.
+
+    Return False if the row is full. The notices that already wait in it then stay.
+    """
     if run.get("removed_folders"):
-        return
+        return True
 
     def add(row):
         reserved = row.get("reserved", [])
         entry = next((e for e in reserved if e["run_id"] == run["run_id"]), None) or waiting(run)
         entry.update(comment_id=number, status=run["status"])
         row["reserved"] = [e for e in reserved if e["run_id"] != run["run_id"]]
-        row["notices"] = [*row.get("notices", []), entry][-KEPT:]
-        return True
+        row["notices"] = [*row.get("notices", []), entry]
+        return True if fits(row) else None
 
-    db.change(busy_key(run), add)
+    return db.change(busy_key(run), add) is not None
 
 
 def catch_up(db, git, run):
@@ -147,11 +170,12 @@ def mark(entry, run, ran, url):
         # One preview of every folder says more than the single results before it.
         if "result" in folder and len(fits) < len(entry["folders"]):
             continue
-        result = {"run_id": run["run_id"], "held": folder.get("holder") == run["run_id"]}
+        # The comment number names the run and its link. Full ones would fill the row.
+        number = (url or "").rpartition("#issuecomment-")[2]
+        result = {"comment": int(number)} if number.isdecimal() else {"run": run["run_id"][:12]}
+        result.update(held=folder.get("holder") == run["run_id"])
         if entry.get("pipeline"):
             result.update(pipeline=run.get("pipeline") == entry["pipeline"])
-        if url:
-            result.update(url=url)
         folder.update(result=result)
         folder.pop("holder", None)
     return True
@@ -203,20 +227,26 @@ def retire_busy(db, git, key, results, only=None):
                 changed = True
                 row["latest"] = latest(run, url)
         row["notices"] = kept
-        return ready if changed else None
+        # One that GitHub keeps refusing must not use up the time of the others.
+        return sorted(ready, key=lambda e: e["tries"]) if changed else None
 
-    done, end = set(), time.monotonic() + SECONDS
+    done, untried, end = set(), set(), time.monotonic() + SECONDS
+    _, _, repo, pr = key.split("#")
+    link = f"https://github.com/{repo}/pull/{pr}#issuecomment-"
     for entry in db.change(key, settle) or []:
         if time.monotonic() > end:
-            break
-        if show(git, entry["comment_id"], comments.answered(entry)):
+            untried.add(entry["comment_id"])
+        elif show(git, entry["comment_id"], comments.answered(entry, link)):
             done.add(entry["comment_id"])
 
     def drop(row):
         row["notices"] = [e for e in row.get("notices", []) if e["comment_id"] not in done]
+        for entry in row["notices"]:
+            if entry["comment_id"] in untried:
+                entry["tries"] -= 1
         return True
 
-    if done:
+    if done or untried:
         db.change(key, drop)
 
 

@@ -283,7 +283,10 @@ def follow_up(db, git, run, rows, shown, url, reviewed):
         if run.get("skipped"):
             notices.catch_up_unchanged(db, git, run)
         elif run.get("reason") == "Target busy":
-            notices.remember(db, run, shown)
+            if notices.remember(db, run, shown) is False:
+                logging.warning("No room to follow the notice of run %s", run["run_id"])
+                text = f"{comments.summary(run, rows, git.settings)}\n\n{comments.UNFOLLOWED}"
+                edit(git, shown, text)
             notices.catch_up(db, git, run)
         else:
             notices.retire(db, git, run, rows, url)

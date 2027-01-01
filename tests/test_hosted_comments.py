@@ -641,6 +641,123 @@ def test_busy_refusal_keeps_the_result_of_the_preview_that_held_the_folder(host,
     assert states(host) == {PLAN + FOLDER: "success", PLAN + OTHER: "failure"}
 
 
+def finished(host, run_id, sent, ending):
+    """Preview the first folder. The second one stays unfinished, or the workflow is interrupted."""
+    host.engine(sent[0][1])
+    host.step("poll", folder=FOLDER)
+
+    def finish():
+        host.run_id = run_id
+        host.step("abort" if ending == "interrupted" else "finish")
+
+    return finish
+
+
+@pytest.mark.parametrize("moment", ["result first", "refusal first", "long after"])
+@pytest.mark.parametrize("ending", ["unfinished", "interrupted"])
+def test_busy_refusal_gives_way_to_an_uncertain_run(host, monkeypatch, ending, moment):
+    run_id, sent = dispatch(host, "pulumi plan pipeline demo")
+    finish = finished(host, run_id, sent, ending)
+    if moment == "result first":
+        during(host, monkeypatch, lambda path, _: path == "issues/7/comments", finish)
+        host.run("pulumi plan " + FOLDER, "failed")
+    else:
+        # The uncertain folder keeps its lock, so a later pipeline is refused. The other one is free.
+        def refused():
+            host.run("pulumi plan pipeline demo", "failed")
+
+        if moment == "refusal first":
+            during(host, monkeypatch, lambda path, method: method == "PATCH", refused)
+        finish()
+        if moment == "long after":
+            refused()
+    assert host.db.get("run#" + run_id)["status"] == "infrastructure_error"
+    wanted = "error" if ending == "interrupted" else "success"
+    assert states(host) == {PLAN + FOLDER: wanted, PLAN + OTHER: "error"}
+    last = {entry["context"]: entry for entry in host.statuses}
+    assert "Target busy" not in str(last)
+    assert ("Run interrupted" in last[PLAN + FOLDER]["description"]) is (ending == "interrupted")
+    saved = host.db.get(f"status#demo#my-org/infra#{SHA}#{PLAN}{FOLDER}")
+    assert saved["run_id"] == run_id and saved["yields_to"] == []
+
+
+@pytest.mark.parametrize("moment", ["result first", "refusal first"])
+@pytest.mark.parametrize("ending", ["engine", "access"])
+def test_busy_refusal_gives_way_to_a_failed_or_denied_run(host, monkeypatch, ending, moment):
+    host.run_id = run_id = host.accept(host.hook("pulumi plan " + FOLDER))["run_id"]
+    host.step("prepare")
+    host.fail = {IDENTITY} if ending == "engine" else set()
+    host.permission = "read" if ending == "access" else "write"
+    if host.step("submit", folder=FOLDER)["pending"]:
+        host.engine(host.requests[-1])
+        host.step("poll", folder=FOLDER)
+    host.permission = "write"
+
+    def finish():
+        host.run_id = run_id
+        host.step("finish")
+
+    def refused():
+        # The run has released the folder but not reported yet. A report takes it.
+        start(host, "pulumi report " + FOLDER)
+        host.run("pulumi plan " + FOLDER, "failed")
+
+    if moment == "result first":
+        seen = during(host, monkeypatch, lambda path, _: path == "issues/7/comments", finish)
+        host.run("pulumi plan " + FOLDER, "failed")
+    else:
+        seen = during(host, monkeypatch, lambda path, method: method == "PATCH", refused)
+        finish()
+    assert seen and states(host) == {PLAN + FOLDER: "failure"}
+    assert host.statuses[-1]["description"].startswith("Preview failed")
+
+
+@pytest.mark.parametrize("outcome", ["engine", "access", "success"])
+def test_slow_busy_refusal_gives_way_to_a_later_preview(host, monkeypatch, outcome):
+    owner, request = start(host, "pulumi report " + FOLDER)
+
+    def act():
+        end(host, owner, request)
+        newer(host, outcome)()
+
+    during(host, monkeypatch, lambda path, _: path == "issues/7/comments", act)
+    host.run("pulumi plan " + FOLDER, "failed")
+    assert states(host) == {PLAN + FOLDER: "success" if outcome == "success" else "failure"}
+    assert "Target busy" not in str(host.statuses)
+
+
+def test_busy_refusal_gives_way_to_an_incomplete_preview_before_it(host):
+    host.fail.add("pulumistate/settings")
+    host.run("pulumi plan pipeline demo", "failed")
+    start(host, "pulumi report " + FOLDER)
+    host.run("pulumi plan pipeline demo", "failed")
+    assert states(host) == {PLAN + FOLDER: "success", PLAN + OTHER: "failure"}
+    assert "Target busy" in host.comments[-1] and "Target busy" not in str(host.statuses)
+
+
+def test_busy_refusal_reports_when_the_run_before_it_never_can(host):
+    """Only the finalizer without GitHub access ends a stopped run, so no result can come from it."""
+    host.run("pulumi plan " + FOLDER)
+    run_id, _ = dispatch(host, "pulumi plan " + FOLDER)
+    host.step("finalize")
+    assert host.db.get("run#" + run_id)["status"] == "infrastructure_error"
+    assert states(host) == {PLAN + FOLDER: "success"}
+    host.run("pulumi plan " + FOLDER, "failed")
+    assert states(host) == {PLAN + FOLDER: "failure"}
+    assert host.statuses[-1]["description"] == "Not previewed: Target busy"
+
+
+def test_busy_refusal_without_its_record_replaces_nothing(host, monkeypatch):
+    host.fail.add("pulumistate/settings")
+    host.run("pulumi plan pipeline demo", "failed")
+    start(host, "pulumi report " + FOLDER)
+    monkeypatch.setattr(notices, "reserve", lambda *args: None)
+    host.run("pulumi plan " + FOLDER, "failed")
+    assert states(host)[PLAN + FOLDER] == "success"
+    host.run("pulumi plan --destroy " + FOLDER, "failed")
+    assert states(host)["openci-pulumi/destroy-preview/" + FOLDER] == "failure"
+
+
 def test_missing_status_permission_blocks_nothing(host, monkeypatch):
     github_calls(host, monkeypatch, lambda path, method: path.startswith("statuses/"))
     plan = host.run("pulumi plan " + FOLDER)
@@ -923,6 +1040,8 @@ def test_help_offers_only_open_commands(host):
 
 # Old skip notices
 
+BUSY = "busy#demo#my-org/infra#7"
+
 
 def skip_busy(host, command):
     """Skip one preview while a report holds the other folder."""
@@ -1069,7 +1188,110 @@ def test_notice_that_never_changes_is_given_up(host, monkeypatch):
         host.now += 2
         host.run("pulumi plan " + FOLDER)
     assert len(tried) == notices.TRIES
-    assert not host.db.get("busy#demo#my-org/infra#7")["notices"]
+    assert not host.db.get(BUSY)["notices"]
+
+
+@pytest.mark.parametrize("source", ["comment", "push"])
+def test_many_notices_all_retire(host, source):
+    host.settings["auto_plan"] = True
+    host.files = [dict(filename=FOLDER + "/Pulumi.yaml", status="modified")]
+    owner, request = start(host, "pulumi report " + FOLDER)
+    numbers = []
+    for count in range(26):
+        event = "pulumi plan " + FOLDER
+        if source == "push":
+            before, host.head = host.head, f"{count + 1:040x}"
+            host.source_sha, host.pushed = host.head, f"2026-12-01T10:{count:02d}:00Z"
+            event = host.push(before=before)
+        host.run(event, "failed")
+        numbers.append(len(host.comments))
+    end(host, owner, request)
+    host.now += 2
+    host.run("pulumi plan " + FOLDER)
+    result = f"[See its result]({host.comment_url(len(host.comments))})"
+    assert all(result in host.shown(number) for number in numbers)
+    assert not host.db.get(BUSY)["notices"]
+
+
+def test_notices_out_of_time_lose_no_try(host, monkeypatch):
+    first, second = busy_notices(host, 2)
+    with monkeypatch.context() as patch:
+        patch.setattr(notices, "SECONDS", -1)
+        for _ in range(notices.TRIES + 2):
+            host.now += 2
+            host.run("pulumi plan " + FOLDER)
+    assert [entry["tries"] for entry in host.db.get(BUSY)["notices"]] == [0, 0]
+    host.now += 2
+    host.run("pulumi plan " + FOLDER)
+    assert "was skipped" in host.shown(first) and "was skipped" in host.shown(second)
+
+
+def skipped(number):
+    """One skipped pipeline with the most folders and the longest names, as its refusal saves it."""
+    names = [f"{number:03d}/{position:02d}/".ljust(192, "x") for position in range(20)]
+    run = dict(run_id=f"{number:064x}", action="plan", commit_hash=SHA, created_at=1000 + number)
+    run.update(trigger_id="demo", repo_name="my-org/infra", notification_target={"pr_number": 7})
+    run.update(pipeline="p" * 64, selection=names, status="failed", reason="Target busy")
+    held = [dict(name=name, order=100000, holder=f"{number:064d}") for name in names]
+    return dict(run, busy_folders=held)
+
+
+def later(run, number):
+    return dict(run, run_id=github.digest([run["run_id"], number]), created_at=10**9)
+
+
+def test_the_largest_notices_keep_their_room(host):
+    """Real registry writes, which refuse a row above the DynamoDB limit."""
+    git = github.GitHub(host.settings)
+    runs = [skipped(number) for number in range(50 + notices.RESERVED)]
+    saved = [dict(notices.waiting(run), comment_id=10**10, status="failed") for run in runs[:50]]
+    for number, entry in enumerate(saved):
+        entry.update(comment_id=10**10 + number)
+    row = dict(pk=BUSY, sk="meta", notices=saved, reserved=[notices.waiting(r) for r in runs[50:]])
+    assert notices.fits(row)
+    host.db.put(row)
+    # Most folders get a result, with a link or without one. No notice is complete yet.
+    link = host.comment_url(10**10 + 99)
+    found = [
+        (later(run, 1), set(run["selection"][:19]), link if n % 2 else None)
+        for n, run in enumerate(runs)
+    ]
+    notices.retire_busy(host.db, git, BUSY, found)
+    row = host.db.get(BUSY)
+    entries = row["notices"] + row["reserved"]
+    assert len(entries) == 60 and not host.edits
+    assert all(sum("result" in folder for folder in entry["folders"]) == 19 for entry in entries)
+    assert all(len(json.dumps(entry)) <= notices.space(entry) for entry in entries)
+    found = [(later(run, 2), set(run["selection"][19:]), link) for run in runs]
+    notices.retire_busy(host.db, git, BUSY, found)
+    assert len(host.edits) == 50 and not host.db.get(BUSY)["notices"]
+    assert host.edits[10**10].count(f"[See its result]({link})") == 1
+
+
+def test_full_row_keeps_its_notices_and_refuses_the_next(host):
+    numbers = []
+    while notices.remember(host.db, skipped(len(numbers)), len(numbers) + 1):
+        numbers.append(len(numbers) + 1)
+    assert len(numbers) >= 50
+    assert [entry["comment_id"] for entry in host.db.get(BUSY)["notices"]] == numbers
+
+
+def test_notice_without_room_says_that_it_stays(host, monkeypatch):
+    first = busy_notices(host, 1)[0]
+    monkeypatch.setattr(notices, "ROOM", notices.space(host.db.get(BUSY)["notices"][0]) + 50)
+    owner, request = start(host, "pulumi report " + FOLDER)
+    run = host.run("pulumi plan " + FOLDER, "failed")
+    second = len(host.comments)
+    assert "notification_failed" not in run and "commit_status_failed" not in run
+    text = host.shown(second)
+    assert text.startswith(host.comments[second - 1]) and comments.UNFOLLOWED in text
+    end(host, owner, request)
+    host.now += 2
+    host.run("pulumi plan " + FOLDER)
+    assert "was skipped" in host.shown(first) and host.shown(second) == text
+    # The room is free again.
+    (third,) = busy_notices(host, 1)
+    assert comments.UNFOLLOWED not in host.shown(third)
 
 
 def test_refused_edit_of_the_unchanged_notice_is_tried_again(host, monkeypatch):

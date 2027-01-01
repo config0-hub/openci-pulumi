@@ -2,7 +2,8 @@
 
 A status only reports. No gate reads it, and a token that cannot write it changes nothing else.
 It is sent after the run released its folders, so a later preview can overtake it. The order in which
-previews took a folder decides which status stays, not the order in which they end.
+previews took a folder decides which status stays, not the order in which they end. A preview that was
+refused because a folder was busy never took one, so it gives way to the previews that did.
 """
 
 import hashlib
@@ -101,10 +102,26 @@ def verdict(run, name, row, reviewed):
 def overtaken(saved, entry):
     """Tell whether the saved status belongs to a later preview than this one.
 
-    The revision of the lock row only grows. Another state target has its own row and count.
+    The revision of the lock row only grows. Another state target has its own row and count. The
+    release of a folder counts too, so a busy refusal also names the previews that it gives way to.
     """
+    if saved["run_id"] in entry["yields_to"]:
+        return True
+    if entry["run_id"] in saved.get("yields_to", []):
+        return False
     key = "order" if saved["identity"] == entry["identity"] else "created_at"
     return saved[key] > entry[key]
+
+
+def refusal(run, name):
+    """Place a busy refusal by what the registry showed then. By now others can have used the folder.
+
+    It gives way to the run that held the folder and to the one that previewed it last. Without that
+    record it replaces nothing.
+    """
+    found = next((f for f in run.get("busy_folders", []) if f["name"] == name), {})
+    before = sorted({found[key] for key in ("holder", "last_plan") if key in found})
+    return dict(order=found.get("order", 0), yields_to=before, identity=run["identities"][name])
 
 
 def report(db, git, run, entry, end):
@@ -159,6 +176,7 @@ def publish(db, git, run, rows, reviewed, url=None):
         state, text = verdict(run, name, found.get(name), reviewed)
         body = dict(state=state, context=context(run["action"], name), description=short(text))
         entry = dict(run_id=run["run_id"], created_at=run["created_at"], identity=target["identity"])
+        entry.update(yields_to=[])
         entry.update(body=body | ({"target_url": url} if url else {}))
         try:
             if name in found:
@@ -167,6 +185,8 @@ def publish(db, git, run, rows, reviewed, url=None):
             else:
                 # It never took the folder. Read the count first, so any later preview is above it.
                 entry.update(order=(db.get("stack#" + entry["identity"]) or {}).get("revision", 0))
+                if run.get("reason") == "Target busy":
+                    entry.update(refusal(run, name))
                 if covered(db, run, entry["identity"]) or reported(db, run, name):
                     continue
             accepted = report(db, git, run, entry, end) and accepted
