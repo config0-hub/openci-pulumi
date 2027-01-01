@@ -229,10 +229,15 @@ def issue(db, git, run, checked, target, selected):
 
 def asked(db, run):
     """Return the request and its comment, only for the one run that consumed the token."""
-    intent = db.get("intent#" + run["confirm"]) if "confirm" in run else None
-    if not intent or intent.get("consumer") != run["run_id"]:
+    if "confirm" not in run:
         return None
-    found = db.get("run#" + intent["intent_run_id"], "prompt")
+    try:
+        intent = db.get("intent#" + run["confirm"])
+        if not intent or intent.get("consumer") != run["run_id"]:
+            return None
+        found = db.get("run#" + intent["intent_run_id"], "prompt")
+    except (BotoCoreError, ClientError):
+        return None  # A lost read only moves the result to a new comment.
     return intent | {k: found[k] for k in ("comment_id", "reviewed")} if found else None
 
 
