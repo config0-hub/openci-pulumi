@@ -312,7 +312,7 @@ Comment commands work either way.
 | Event | What happens |
 | --- | --- |
 | A project's `Pulumi.yaml`, `__main__.py` or `.openci_pulumi/config.yaml` changes | That folder is previewed. Several folders share one run and one result |
-| No registered project changes | One skip notice. Later pushes update that notice. A push that removes another project posts a new one, because GitHub tells nobody about an edit. If pushes overlap, the notice ends with the result of the latest one |
+| No registered project changes | Later pushes usually update one skip notice. A push that removes another project posts a new notice because GitHub sends no notification for an edit. Check the commit if pushes overlap |
 | A project file is removed or moved away | The heading counts the removed projects. The result names them and does not preview any. Nothing is destroyed. The notice speaks of its own commit, and a removal does not require a destroy |
 | More than 20 registered projects change or are removed | The run fails, and the heading says **not started**. The text below it counts the projects and names up to 20 removed ones |
 | Over 3,000 files change, GitHub does not return the complete list, or the PR or its base branch changes while it is read | The run fails with a request to comment. It never previews part of the list |
@@ -343,11 +343,11 @@ Each skip notice names its commit. If GitHub does not answer an edit in time and
 it later, an older notice can come back until the next push. Compare its commit with the
 PR head.
 
-Two pushes can share one second. Then the live head and the commits before and after each
-push tell which one is later. If they do not, a notice of a removed project stays, so it can
-name an older commit until the next push. If GitHub does not return the head, every notice
-stays, but a newly removed project can still get its own. A run that could not tell sets
-`notification_failed` and keeps its result.
+When several pushes arrive in one second, the controller checks the current PR head and
+the commits before and after each push. An older removal warning can stay until the next
+push, even if the project was restored and the run has no `notification_failed` flag.
+If GitHub does not return the head, existing notices stay and a newly removed project
+can still get its own notice. Check the commit on the notice before acting on it.
 
 GitHub does not resend a failed delivery by itself. Redeliver it from the webhook
 settings or comment `pulumi plan <folders>`. If one second holds the same push from
