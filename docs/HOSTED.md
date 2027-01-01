@@ -541,8 +541,9 @@ Commit `aaaaaaa`. Requested by ci-service.
 * The notice that no registered project changed gets the same note after any later preview, also if
   that preview ended first. A notice about removed projects stays.
 * If GitHub refuses such an edit, the next preview of the PR tries it again. A notice about a busy
-  folder gets five tries in all. Other notices change anyway. If the controller runs out of time
-  before it tries a notice, that does not count as a try. The next preview goes on with the rest.
+  folder gets five tries in all. Other notices change anyway. Each try counts just before its edit is
+  sent, also when several previews end together. If the controller runs out of time before it tries a
+  notice, that does not count as a try. The next preview goes on with the rest.
 * All skipped previews of one PR that wait for a result share one registry row, and DynamoDB stores at
   most 400 KB in a row. That is enough for more than 1,000 skipped previews of one folder with a short
   name, or for at least 50 with 20 folder names of 192 characters each. In a full row the earlier
@@ -737,8 +738,9 @@ Use consistent reads for the actual run and folder rows.
   `busy#<trigger_id>#<repo>#<pr>/meta` row lists skipped previews under `notices`, also for 90 days.
   Each of their `folders` names the run that was the `holder` until it has a `result`. That holds the
   number of the PR `comment`, or the start of the `run` ID if the link is unknown. `tries` counts the
-  edits of a notice whose folders all have a result. `reserved` lists skipped previews whose notice
-  is not saved yet, and `latest` names the latest plan that ended on the PR.
+  edits of a notice whose folders all have a result, each one just before it is sent. `reserved`
+  lists skipped previews whose notice is not saved yet, and `latest` names the latest plan that ended
+  on the PR.
 * `status#<trigger_id>#<repo>#<commit>#<context>/meta` holds the latest commit status of one folder
   for 90 days: its `body`, the `run_id` and the `order` of the preview that it came from. A busy refusal
   lists under `yields_to` the runs whose status replaces it. No gate reads it.

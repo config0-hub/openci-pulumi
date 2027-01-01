@@ -42,7 +42,7 @@ def space(entry):
     folders = [
         {"name": f["name"], "order": f.get("order", 0), "holder": "0" * 64} for f in entry["folders"]
     ]
-    whole = {**entry, "folders": folders, "comment_id": 10**12, "status": "failed", "tries": TRIES + 1}
+    whole = {**entry, "folders": folders, "comment_id": 10**12, "status": "failed", "tries": TRIES}
     return len(json.dumps(whole)) + 2
 
 
@@ -201,6 +201,9 @@ def retire_busy(db, git, key, results, only=None):
     """Replace each notice whose folders all have a result. It stays saved until its edit succeeds.
 
     A run that only looks for its own notice names it. Then the others keep their tries.
+
+    Two previews can do this at the same time. Each try is saved just before its own edit, so the row
+    never counts one that is still to come, and a notice with no try left can go.
     """
 
     def settle(row):
@@ -216,8 +219,7 @@ def retire_busy(db, git, key, results, only=None):
                 changed = mark(entry, *result) or changed
             if all("result" in folder for folder in entry["folders"]):
                 changed = True
-                entry["tries"] = entry.get("tries", 0) + 1
-                if entry["tries"] > TRIES:
+                if entry.setdefault("tries", 0) >= TRIES:
                     kept.pop()
                 else:
                     ready.append(entry)
@@ -228,26 +230,29 @@ def retire_busy(db, git, key, results, only=None):
                 row["latest"] = latest(run, url)
         row["notices"] = kept
         # One that GitHub keeps refusing must not use up the time of the others.
-        return sorted(ready, key=lambda e: e["tries"]) if changed else None
+        ready.sort(key=lambda e: e["tries"])
+        return [(e["comment_id"], e["tries"]) for e in ready] if changed else None
 
-    done, untried, end = set(), set(), time.monotonic() + SECONDS
+    done, end = set(), time.monotonic() + SECONDS
     _, _, repo, pr = key.split("#")
     link = f"https://github.com/{repo}/pull/{pr}#issuecomment-"
-    for entry in db.change(key, settle) or []:
-        if time.monotonic() > end:
-            untried.add(entry["comment_id"])
-        elif show(git, entry["comment_id"], comments.answered(entry, link)):
+    ready = db.change(key, settle) or []
+
+    def claim(row):
+        """Drop the notices that changed and count one try of the next. Return it, or {} at the end."""
+        saved = row.get("notices", [])
+        row["notices"] = [e for e in saved if e["comment_id"] not in done]
+        left = {(e["comment_id"], e["tries"]): e for e in row["notices"] if "tries" in e}
+        # Another preview changed or tried each one that is gone or has more tries now.
+        pick = next((n for n in ready if n in left), None)
+        if pick and time.monotonic() <= end:
+            left[pick]["tries"] += 1
+            return left[pick]
+        return {} if len(row["notices"]) < len(saved) else None
+
+    while ready and (entry := db.change(key, claim)):
+        if show(git, entry["comment_id"], comments.answered(entry, link)):
             done.add(entry["comment_id"])
-
-    def drop(row):
-        row["notices"] = [e for e in row.get("notices", []) if e["comment_id"] not in done]
-        for entry in row["notices"]:
-            if entry["comment_id"] in untried:
-                entry["tries"] -= 1
-        return True
-
-    if done or untried:
-        db.change(key, drop)
 
 
 def show(git, number, text):

@@ -1266,6 +1266,122 @@ def test_notices_out_of_time_lose_no_try(host, monkeypatch):
     assert "was skipped" in host.shown(first) and "was skipped" in host.shown(second)
 
 
+def notice_edits(host, monkeypatch, numbers, before):
+    """Record each edit of these notices. `before` acts while the edit is on its way to GitHub."""
+    answer, sent = host.answer, []
+
+    def watched(path, body=None, method=None, limit=None):
+        number = int(path.rpartition("/")[2]) if method == "PATCH" else None
+        if number in numbers:
+            sent.append(number)
+            before(number)
+        return answer(path, body, method, limit)
+
+    monkeypatch.setattr(host, "answer", watched)
+    return sent
+
+
+def finish_other(host, other):
+    """Let another preview of the PR post its result now, and change notices too."""
+    current = host.run_id
+    end(host, *other, folder=OTHER)
+    host.run_id = current
+
+
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.parametrize("overlap", ["both out of time", "one out of time"])
+def test_overlapping_previews_make_the_fifth_try(host, monkeypatch, overlap, refused):
+    (notice,) = busy_notices(host, 1)
+    clock, begin, numbers, other = [0], 0 if overlap == "both out of time" else 56, [notice], []
+
+    def before(number):
+        if number == notice:
+            if refused or sent.count(notice) < notices.TRIES:
+                raise github.Failure("GitHub request failed")
+        elif other and clock[0] >= begin:
+            finish_other(host, other.pop())
+        clock[0] += 7
+
+    sent = notice_edits(host, monkeypatch, numbers, before)
+    monkeypatch.setattr(notices, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    for _ in range(notices.TRIES - 1):
+        host.now += 2
+        host.run("pulumi plan " + FOLDER)
+    # The notice has one try left and comes last. The first preview never gets that far.
+    numbers += busy_notices(host, 10)
+    host.now += 2
+    other.append(start(host, "pulumi plan " + OTHER))
+    host.run("pulumi plan " + FOLDER)
+    assert not other
+    if overlap == "both out of time":
+        assert sent.count(notice) == notices.TRIES - 1
+        saved = {entry["comment_id"]: entry["tries"] for entry in host.db.get(BUSY)["notices"]}
+        assert saved[notice] == notices.TRIES - 1
+    else:
+        assert sent.count(notice) == notices.TRIES
+    for _ in range(3):
+        host.now += 2
+        host.run("pulumi plan " + FOLDER)
+    assert sent.count(notice) == notices.TRIES and not host.db.get(BUSY)["notices"]
+    assert ("was skipped" in host.shown(notice)) is not refused
+    assert all("was skipped" in host.shown(number) for number in numbers[1:])
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_preview_that_ends_during_the_fifth_try_adds_none(host, monkeypatch, refused):
+    (notice,) = busy_notices(host, 1)
+    other = start(host, "pulumi plan " + OTHER)
+
+    def before(number):
+        if len(sent) == notices.TRIES:
+            finish_other(host, other)
+        if refused or len(sent) < notices.TRIES:
+            raise github.Failure("GitHub request failed")
+
+    sent = notice_edits(host, monkeypatch, [notice], before)
+    for _ in range(notices.TRIES + 2):
+        host.now += 2
+        host.run("pulumi plan " + FOLDER)
+    assert len(sent) == notices.TRIES and not host.db.get(BUSY)["notices"]
+    assert ("was skipped" in host.shown(notice)) is not refused
+
+
+def test_overlapping_previews_share_the_notices(host, monkeypatch):
+    numbers = busy_notices(host, 6)
+    other = [start(host, "pulumi plan " + OTHER)]
+
+    def before(number):
+        if number == numbers[2] and other:
+            finish_other(host, other.pop())
+
+    sent = notice_edits(host, monkeypatch, numbers, before)
+    host.now += 2
+    host.run("pulumi plan " + FOLDER)
+    # Only the edit that was on its way when the other preview ended can be sent twice.
+    assert sorted(sent) == sorted([*numbers, numbers[2]])
+    assert not host.db.get(BUSY)["notices"]
+    assert all("was skipped" in host.shown(number) for number in numbers)
+
+
+def test_stopped_controller_counts_only_the_edit_it_sent(host, monkeypatch):
+    numbers = busy_notices(host, 3)
+
+    class Stopped(BaseException):
+        pass
+
+    def before(number):
+        if number == numbers[1]:
+            raise Stopped
+
+    with monkeypatch.context() as patch:
+        notice_edits(host, patch, numbers, before)
+        host.now += 2
+        with pytest.raises(Stopped):
+            host.run("pulumi plan " + FOLDER)
+    saved = [(entry["comment_id"], entry["tries"]) for entry in host.db.get(BUSY)["notices"]]
+    assert saved == [(numbers[1], 1), (numbers[2], 0)]
+
+
 def skipped(number):
     """One skipped pipeline with the most folders and the longest names, as its refusal saves it."""
     names = [f"{number:03d}/{position:02d}/".ljust(192, "x") for position in range(20)]
