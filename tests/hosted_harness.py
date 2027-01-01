@@ -55,6 +55,8 @@ class Harness:
         self.fork = False
         self.comments = []
         self.edits = {}
+        self.touched = []
+        self.statuses = []
         self.pulls = {}
         self.files = []
         self.diffs = {}
@@ -121,8 +123,10 @@ class Harness:
     def answer(self, path, body=None, method=None, limit=None):
         if method == "PATCH":
             # Keep the original text in comments, so a test can tell a post from an edit.
-            self.edits[int(path.removeprefix("issues/comments/"))] = body["body"]
-            return {}
+            number = int(path.removeprefix("issues/comments/"))
+            self.edits[number] = body["body"]
+            self.touched.append(number)
+            return {"id": number, "html_url": self.comment_url(number)}
         return self.github(path, body)
 
     def github(self, path, body=None):
@@ -153,8 +157,11 @@ class Harness:
         if path == "issues/7/comments":
             self.comments.append(body["body"])
             number = len(self.comments)
-            url = f"https://github.com/{self.settings['repo']}/pull/7#issuecomment-{number}"
-            return {"id": number, "html_url": url}
+            self.touched.append(number)
+            return {"id": number, "html_url": self.comment_url(number)}
+        if path.startswith("statuses/"):
+            self.statuses.append({"sha": path.removeprefix("statuses/"), **body})
+            return {"id": len(self.statuses)}
         assert path.startswith("contents/") and path.endswith("?ref=" + self.source_sha)
         name = path.split("?")[0].removeprefix("contents/")
         blob = (
@@ -168,6 +175,14 @@ class Harness:
             "encoding": "base64",
             "content": base64.b64encode(blob).decode(),
         }
+
+    def comment_url(self, number):
+        return f"https://github.com/{self.settings['repo']}/pull/7#issuecomment-{number}"
+
+    def shown(self, number=None):
+        """What a comment says now. Without a number, the one that was written last."""
+        number = number or self.touched[-1]
+        return self.edits.get(number, self.comments[number - 1])
 
     def objects(self, path):
         """Answers that depend only on the commits or trees in the path, never on the live head."""

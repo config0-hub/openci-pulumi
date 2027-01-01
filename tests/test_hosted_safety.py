@@ -174,9 +174,9 @@ def test_engine_fallback_redacts_context_and_retains_uncertain_owner(host, actio
     assert row["status"] == ("infrastructure_error" if uncertain else "failed")
     assert ("oversized" if size == 1000000 else label) in row["reason"]
     assert (host.db.get("stack#" + IDENTITY).get("owner") == host.run_id) is uncertain
-    assert "private-data" not in str([host.db.table.scan(), host.comments])
+    assert "private-data" not in str([host.db.table.scan(), host.comments, host.edits, host.statuses])
     if uncertain:
-        assert "Do not resubmit" in host.comments[-1]
+        assert "Do not resubmit" in (host.shown() if mutation else host.comments[-1])
     else:
         assert label in host.comments[-1]
         assert (

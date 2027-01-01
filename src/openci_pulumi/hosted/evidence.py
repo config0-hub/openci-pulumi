@@ -52,6 +52,10 @@ ERRORS = {
 }
 
 
+# The job can only report these before Pulumi starts to change anything.
+UNCHANGED_FAILURES = ("Bootstrap failed", "wrong session", "state changed", "stack locked")
+
+
 def validate(job, result):
     action = job["action"]
     require(

@@ -10,10 +10,10 @@ from http.client import HTTPException
 from botocore.exceptions import BotoCoreError, ClientError
 
 from ..results import Failure, require
-from . import advisory, comments, gates, transport
+from . import advisory, comments, gates, notices, status, transport
 from .engine import ResourceRefused
 from .evidence import BINDING
-from .github import COMMENT_LIMIT, UNREADABLE, GitHub
+from .github import COMMENT_LIMIT, GitHub, Refusals
 from .registry import Conflict, Registry, folder_key, registration
 
 TERMINAL = ("succeeded", "failed", "infrastructure_error")
@@ -69,9 +69,14 @@ def build_job(run, folder, cfg, expected_state):
 
 
 def preflight(git, run):
-    configs = {}
+    """Check every folder before any lock, so one answer names each folder that cannot run."""
+    configs, reasons = {}, []
     for name in run["selection"]:
-        cfg = resolve(git, run, name)
+        try:
+            cfg = resolve(git, run, name)
+        except Failure as exc:
+            reasons.append(str(exc))
+            continue
         # UUIDs and reviewed SHA-256 state digests are fixed-width hex.
         # Measure the complete job without assuming a role or taking a lock.
         job = build_job(run, name, cfg, expected_state="0" * 64)
@@ -79,8 +84,10 @@ def preflight(git, run):
         try:
             transport.serialize_job(job)
         except Failure as exc:
-            raise Failure(f"`{name}` {exc}") from None
+            reasons.append(f"`{name}` {exc}")
         configs[name] = cfg
+    if reasons:
+        raise Refusals(reasons, len(run["selection"]))
     return configs
 
 
@@ -101,15 +108,56 @@ def check_mutation(db, git, run, intent, consume, configs=None):
     return folder, configs[folder], targets[folder], selected["state_digest"]
 
 
+def busy_run(db, run, identity):
+    """Return what the PR may know of the run that holds a target. An unknown holder is no error."""
+    try:
+        owner = (db.get("stack#" + identity) or {}).get("owner")
+        found = db.get("run#" + owner) if owner else None
+    except (BotoCoreError, ClientError):
+        return {}
+    if not found or any(found.get(key) != run[key] for key in ("repo_name", "trigger_id")):
+        return {}
+    holder = {"action": found["action"], "ended": found["status"] in TERMINAL}
+    if number := found.get("notification_target", {}).get("pr_number"):
+        holder.update(pr_number=number)
+    return holder
+
+
+def replace_prompt(git, intent, text):
+    """Show this in the comment that asked for the confirmation. Return the reply, or None."""
+    for _ in range(2):  # Both attempts write the same text.
+        try:
+            return git.edit(intent["comment_id"], comments.with_record(text, intent)) or {}
+        except (Failure, HTTPException, OSError, ValueError):
+            continue
+    return None
+
+
 def acknowledge(db, git, run):
     try:
         if claim := db.claim_reply(run["pk"], "progress"):
-            reply = git.comment(run["notification_target"]["pr_number"], comments.accepted(run))
-            claim.update(comment_id=reply["id"])
+            text = comments.accepted(run)
+            intent = gates.asked(db, run)
+            if intent and replace_prompt(git, intent, text) is not None:
+                number = intent["comment_id"]
+            else:
+                number = git.comment(run["notification_target"]["pr_number"], text)["id"]
+            claim.update(comment_id=number)
             db.put(claim)
     except Exception:
         # A lost progress reply must never cause a second POST or change dispatch.
         logging.warning("Could not acknowledge run %s", run["run_id"])
+
+
+def started(db, git, run):
+    """Say that the confirmed change runs now. The dispatch is already recorded."""
+    try:
+        intent, progress = gates.asked(db, run), db.get(run["pk"], "progress")
+        if intent and progress and progress.get("comment_id") == intent["comment_id"]:
+            text = comments.with_record(comments.accepted(run, started=True), intent)
+            git.edit(intent["comment_id"], text)
+    except Exception:
+        logging.warning("Could not show the start of run %s", run["run_id"])
 
 
 def bound(git, run):
@@ -117,16 +165,49 @@ def bound(git, run):
     return git.repo == run["repo_name"] and git.settings["trigger_id"] == run["trigger_id"]
 
 
-def settle(db, git, run, url, rows):
+def publish(db, git, run, text, intent=None):
+    """Put a result on the PR once. A confirmed change reports in the comment that asked for it."""
+    if intent and (reply := replace_prompt(git, intent, text)) is not None:
+        return {"id": intent["comment_id"], **reply}
+    return git.comment(run["notification_target"]["pr_number"], text)
+
+
+def settle(db, git, run, url, rows, shown=None):
     """Replace the progress text of a finished run. This never changes its outcome."""
     if not bound(git, run):
         return
     try:
         progress = db.get(run["pk"], "progress")
-        if progress and "comment_id" in progress:
-            git.edit(progress["comment_id"], comments.settled(run, url, rows, git.settings))
+        # Never cover a result that already stands in the same comment.
+        if progress and "comment_id" in progress and progress["comment_id"] != shown:
+            text = comments.settled(run, url, rows, git.settings)
+            intent = gates.asked(db, run)
+            if intent and intent["comment_id"] == progress["comment_id"]:
+                text = comments.with_record(text, intent)
+            git.edit(progress["comment_id"], text)
     except Exception:
         logging.warning("Could not settle the progress reply of run %s", run["run_id"])
+
+
+def follow_up(db, git, run, rows, shown, url, reviewed):
+    """Report beside the merge button and retire old notices. The run and its locks are settled."""
+    if not bound(git, run):
+        return
+    try:
+        if not status.publish(db, git, run, rows, reviewed, url):
+            run["commit_status_failed"] = True
+            db.put(run)
+    except Exception:
+        logging.warning("Could not publish the commit status of run %s", run["run_id"])
+    if shown is None or run["action"] not in gates.PREVIEW.values():
+        return
+    try:
+        if run.get("reason") == "Target busy":
+            notices.remember(db, run, shown)
+        else:
+            notices.retire(db, git, run, rows, url)
+    except Exception:
+        logging.warning("Could not update the earlier notices of run %s", run["run_id"])
 
 
 def select_changed(git, run):
@@ -143,7 +224,9 @@ def select_changed(git, run):
             changed.append(name)
     if gone:
         run.update(removed_folders=gone)
-    text = f"{len(changed) + len(gone)} registered projects changed or removed, more than the limit of 20"
+    text = (
+        f"{len(changed) + len(gone)} registered projects changed or removed, more than the limit of 20"
+    )
     if changed:
         text += ". Comment `pulumi plan` with at most 20 folders"
     require(len(changed) + len(gone) <= 20, text)
@@ -152,18 +235,9 @@ def select_changed(git, run):
         run.update(skipped=True)
 
 
-def live_head(git, run):
-    """Return the head of the PR now, or None if GitHub does not tell."""
-    try:
-        sha = git.request(f"pulls/{run['notification_target']['pr_number']}")["head"]["sha"]
-        return sha if re.fullmatch("[0-9a-f]{40}", sha) else None
-    except UNREADABLE:
-        return None
-
-
 def newer_head(git, run):
     """Return the live head if it is not the reviewed one. Unknown changes nothing."""
-    sha = live_head(git, run)
+    sha = git.live_head(run["notification_target"]["pr_number"])
     return sha if sha != run["commit_hash"] else None
 
 
@@ -200,7 +274,7 @@ def prepare(db, git, run):
         try:
             targets.append(db.lock(run, identity))
         except Failure:
-            run.update(busy_folder=name)
+            run.update(busy_folder=name, busy_run=busy_run(db, run, identity))
             raise
     # Supersede earlier previews only once every target is held. A busy run changes none.
     if run["action"] in ("plan", "plan_destroy"):
@@ -268,6 +342,8 @@ def submit(db, git, run, folder):
     ack = transport.dispatch(git.settings, job, cfg["timeout"], before_send)
     row.update(status="running", **ack)
     db.put(row)
+    if action in gates.GRACE:
+        started(db, git, run)
     return {"pending": True}
 
 
@@ -317,7 +393,7 @@ def supersedes(git, run, notice, gone, untold):
     pushed = run.get("pushed_at", 0)
     if "pushed_at" not in notice or notice["pushed_at"] != pushed:
         return pushed >= notice.get("pushed_at", 0)
-    commit, live = run["commit_hash"], live_head(git, run)
+    commit, live = run["commit_hash"], git.live_head(run["notification_target"]["pr_number"])
     if run.get("newer_head") or live not in (None, commit):
         return False
     follows, followed = run.get("before") == notice.get("commit_hash"), notice.get("before") == commit
@@ -337,7 +413,7 @@ def publish_skip(db, git, run, text):
     latest push. Whoever wrote to GitHub last reads it again and corrects the notice.
     """
     pr = run["notification_target"]["pr_number"]
-    key = f"skip#{run['trigger_id']}#{git.repo}#{pr}"
+    key = notices.skip_key(run)
     pushed, gone = run.get("pushed_at", 0), run.get("removed_folders", [])
     while True:
         notice = db.get(key) or {"pk": key, "sk": "meta"}
@@ -350,6 +426,7 @@ def publish_skip(db, git, run, text):
         notice.update(pushed_at=pushed, text=text, expire_ttl=int(time.time()) + 90 * 86400)
         # What this text shows. The removed_folders are those that a sent comment told.
         notice.update(commit_hash=run["commit_hash"], before=run.get("before"), shown_removed=gone)
+        notice.pop("retired", None)
         if not fresh:
             notice.update(removed_folders=gone)
         try:
@@ -406,7 +483,8 @@ def finish(db, git, run, failure=None):
     if "confirm" in run and run["status"] == "succeeded" and run["checkpoint"]:
         run.update(run["checkpoint"])
     preview = run["action"] in gates.PREVIEW.values()
-    url = None
+    url = shown = None
+    reviewed = False
     if (
         git
         and bound(git, run)
@@ -417,20 +495,24 @@ def finish(db, git, run, failure=None):
             advisory.annotate(db, git, run, rows)
             if sha := newer_head(git, run):
                 run.update(newer_head=sha)
+        intent = gates.asked(db, run)
+        reserve = len(comments.with_record("", intent)) if intent else 0
         text = comments.summary(run, rows, git.settings)
         try:
             require(db.claim_reply(run["pk"], "summary"), "Summary already claimed")
-            if len(text) >= COMMENT_LIMIT:
+            if len(text) + reserve >= COMMENT_LIMIT:
                 # Keep the uncertainty warning. A partial review cannot authorize a change.
                 run["notification_failed"] = True
                 if run["status"] == "succeeded" and preview:
                     run["status"] = "failed"
                     run["incomplete"] = True
-                text = comments.summary(run, rows, git.settings, compact=True)
+                text = comments.summary(run, rows, git.settings, compact=True, reserve=reserve)
             if run.get("skipped"):
                 url = publish_skip(db, git, run, text)
             else:
-                url = link(git, git.comment(run["notification_target"]["pr_number"], text))
+                reply = publish(db, git, run, text, intent)
+                shown, url = reply.get("id"), link(git, reply)
+                reviewed = not run.get("notification_failed")
             if preview and run["status"] == "succeeded" and not run.get("skipped"):
                 run["review_published"] = True
         except (Failure, HTTPException, OSError, ValueError, RuntimeError, BotoCoreError, ClientError):
@@ -444,26 +526,42 @@ def finish(db, git, run, failure=None):
     db.put(run)
     result = release(db, run)
     if git and run["ingress_source"] == "github":
-        settle(db, git, run, url, rows)
+        settle(db, git, run, url, rows, shown)
+        follow_up(db, git, run, rows, shown, url, reviewed)
     return result
 
 
-def report_abort(db, git, run):
-    """Show what is known of every folder. Siblings that finished keep their results."""
+def report_abort(db, git, run, claimed):
+    """Show what is known of every folder. Siblings that finished keep their results.
+
+    Without the claim, an earlier attempt can already have posted. Then only an edit is safe.
+    """
     rows = [db.get(run["pk"], folder_key(folder)) for folder in run.get("jobs", [])]
-    url = None
+    url = shown = None
+    intent = gates.asked(db, run)
+    if not claimed and not intent:
+        return follow_up(db, git, run, rows, None, None, False)
     if run["action"] in gates.PREVIEW.values():
         advisory.annotate(db, git, run, rows)
+    reserve = len(comments.with_record("", intent)) if intent else 0
+    text = comments.summary(run, rows, git.settings)
+    whole = len(text) + reserve < COMMENT_LIMIT
+    if not whole:
+        text = comments.summary(run, rows, git.settings, compact=True, reserve=reserve)
     try:
-        text = comments.summary(run, rows, git.settings)
-        if len(text) >= COMMENT_LIMIT:
-            text = comments.summary(run, rows, git.settings, compact=True)
-        url = link(git, git.comment(run["notification_target"]["pr_number"], text))
+        if claimed:
+            reply = publish(db, git, run, text, intent)
+        else:
+            reply = replace_prompt(git, intent, text)
+            require(reply is not None, "Result not shown")
+            reply = {"id": intent["comment_id"], **reply}
+        shown, url = reply.get("id"), link(git, reply)
     except (Failure, HTTPException, OSError, ValueError, RuntimeError):
         run["notification_failed"] = True
-    settle(db, git, run, url, rows)
+    settle(db, git, run, url, rows, shown)
     if run.get("notification_failed"):
         db.put(run)
+    follow_up(db, git, run, rows, shown, url, whole and shown is not None)
 
 
 def abort(db, run):
@@ -473,8 +571,8 @@ def abort(db, run):
     if run["ingress_source"] == "github":
         try:
             git = GitHub(registration())
-            if bound(git, run) and db.claim_reply(run["pk"], "summary"):
-                report_abort(db, git, run)
+            if bound(git, run):
+                report_abort(db, git, run, bool(db.claim_reply(run["pk"], "summary")))
         except Exception:
             # The registry is already terminal. Never redrive for a lost reply.
             logging.warning("Could not publish abort for run %s", run["run_id"])
@@ -531,6 +629,8 @@ def task(event):
             run["failure_stage"] = "prepare"
             if isinstance(exc, Failure):
                 run["reason"] = str(exc)
+            if isinstance(exc, Refusals):
+                run["reasons"] = exc.reasons
             finish(db, git, run, "failed" if isinstance(exc, Failure) else "infrastructure_error")
             return {"run_id": run["run_id"], "folders": [], "wait": 0}
         row = db.get(run["pk"], folder_key(event["folder"])) or {

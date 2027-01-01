@@ -3,13 +3,15 @@
 import secrets
 import time
 
+from botocore.exceptions import BotoCoreError, ClientError
+
 from ..results import require
 from . import advisory, comments
 from .comments import GRACE, PREVIEW, plan_command, request_command
 from .github import digest
-from .registry import folder_key
+from .registry import Conflict, folder_key
 
-USED_TOKEN = "Token already used. Do not resubmit. Check the previous run"
+USED_TOKEN = comments.USED_TOKEN
 
 
 def binding(run):
@@ -214,7 +216,24 @@ def issue(db, git, run, checked, target, selected):
     db.put(run)
     # Check the other PR again here. It can merge after the preview.
     review = {k: v for k, v in selected.items() if k not in advisory.FIELDS} | found
-    git.comment(intent["pr_number"], comments.prompt(run, intent, review))
+    reply = git.comment(intent["pr_number"], comments.prompt(run, intent, review))
+    if number := (reply or {}).get("id"):
+        row = {"pk": run["pk"], "sk": "prompt", "comment_id": number}
+        row.update(reviewed=comments.phrase(comments.planned(selected)[0]))
+        try:
+            db.put(row)
+        except (BotoCoreError, ClientError, Conflict):
+            # Only the place of the result depends on this row. The result is then a new comment.
+            pass
+
+
+def asked(db, run):
+    """Return the request and its comment, only for the one run that consumed the token."""
+    intent = db.get("intent#" + run["confirm"]) if "confirm" in run else None
+    if not intent or intent.get("consumer") != run["run_id"]:
+        return None
+    found = db.get("run#" + intent["intent_run_id"], "prompt")
+    return intent | {k: found[k] for k in ("comment_id", "reviewed")} if found else None
 
 
 def authorize(db, run, intent, checked, target, consume):

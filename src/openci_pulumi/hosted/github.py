@@ -26,6 +26,18 @@ DIFF_UNREADABLE = (
 )
 
 
+class Refusals(Failure):
+    """Every folder that cannot run, each with its own safe reason."""
+
+    def __init__(self, reasons, total):
+        super().__init__(
+            reasons[0]
+            if len(reasons) == 1
+            else f"{len(reasons)} of {total} selected folders cannot run. No folder was started"
+        )
+        self.reasons = reasons
+
+
 class ClosedPullRequest(Failure):
     """Trusted repository and operator, but the PR is closed."""
 
@@ -126,8 +138,12 @@ def load_yaml(filename, source):
     # Explicit tags can raise Python constructor errors outside yaml.YAMLError.
     try:
         return yaml.load(source, DataLoader)
+    except yaml.YAMLError as exc:
+        # The line is safe to show. The parser's own text can repeat the content.
+        mark = getattr(exc, "problem_mark", None)
+        line = f" at line {mark.line + 1}" if mark else ""
+        raise Failure(f"Invalid YAML in `{filename}`{line}") from None
     except (
-        yaml.YAMLError,
         ValueError,
         RecursionError,
         KeyError,
@@ -217,13 +233,22 @@ class GitHub:
             )
         return sha
 
+    def live_head(self, pr):
+        """Return the head of the PR now, or None if GitHub does not tell."""
+        try:
+            sha = self.request(f"pulls/{pr}")["head"]["sha"]
+            return sha if re.fullmatch("[0-9a-f]{40}", sha) else None
+        except UNREADABLE:
+            return None
+
     def comment(self, pr, text):
         require(len(text) < COMMENT_LIMIT, "Review too large")
         return self.request(f"issues/{pr}/comments", {"body": text})
 
     def edit(self, comment_id, text):
         """Only for comments of this controller, by the ID that GitHub returned for them."""
-        self.request(f"issues/comments/{comment_id}", {"body": text}, "PATCH")
+        require(len(text) < COMMENT_LIMIT, "Review too large")
+        return self.request(f"issues/comments/{comment_id}", {"body": text}, "PATCH")
 
     def diff_range(self, pr, sha):
         """Return the base commit and file count of an open, registered PR at this head, or fail.
@@ -317,23 +342,33 @@ class GitHub:
         except Failure as exc:
             raise Failure(f"Pipeline `{filename}` — {exc}") from None
 
+    def project_file(self, sha, name):
+        """Name the file that GitHub did not return."""
+        try:
+            return self.file(sha, name)
+        except Failure as exc:
+            raise Failure(f"Cannot read `{name}` at this commit. {exc}") from None
+
     def config(self, sha, folder):
         binding = self.settings["targets"][folder]
         root = path(folder) + "/"
         config_path = root + ".openci_pulumi/config.yaml"
-        data = load_yaml(config_path, self.file(sha, config_path))
-        require(isinstance(data, dict) and set(data) <= {"apply", "destroy"}, "Invalid gates")
+        data = load_yaml(config_path, self.project_file(sha, config_path))
+        require(
+            isinstance(data, dict) and set(data) <= {"apply", "destroy"},
+            f"Invalid gates in `{config_path}`",
+        )
         gates = {}
         for action in ("apply", "destroy"):
             block = data.get(action, {"allow": False})
             require(
                 isinstance(block, dict) and set(block) == {"allow"} and type(block["allow"]) is bool,
-                "Invalid folder gate",
+                f"Invalid folder gate `{action}` in `{config_path}`. Use only `allow: true` or `allow: false`",
             )
             gates[action] = block["allow"]
 
         manifest_path = root + "Pulumi.yaml"
-        manifest = self.file(sha, manifest_path)
+        manifest = self.project_file(sha, manifest_path)
         project = load_yaml(manifest_path, manifest)
         require(
             isinstance(project, dict)
@@ -341,10 +376,11 @@ class GitHub:
             and isinstance(project.get("description", ""), str)
             and project.get("name") == binding["project"]
             and project.get("runtime") == "python",
-            "Expected registered Python project",
+            "Expected registered Python project: "
+            f"`{manifest_path}` needs the registered name, `runtime: python` and no other settings",
         )
         # The program crosses the controller as opaque UTF-8 data only.
-        files = {"Pulumi.yaml": manifest, "__main__.py": self.file(sha, root + "__main__.py")}
+        files = {"Pulumi.yaml": manifest, "__main__.py": self.project_file(sha, root + "__main__.py")}
         pin = digest(
             [sha, folder, files, data, binding, self.settings["roles"], self.settings["external_id"]]
         )

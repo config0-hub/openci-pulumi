@@ -9,12 +9,11 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from ..results import Failure
 from .comments import NEUTRAL
+from .evidence import UNCHANGED_FAILURES
 from .registry import Conflict
 
 # What a check can add to a folder row.
 FIELDS = ("unmerged_apply", "apply_history_unknown")
-# The job can only report these before Pulumi starts to change anything.
-UNCHANGED_FAILURES = ("Bootstrap failed", "wrong session", "state changed", "stack locked")
 
 
 def applied(run, complete):
