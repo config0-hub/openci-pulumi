@@ -88,8 +88,8 @@ cover applies that failed early, partly or without an answer, unreadable apply h
 lost lock races, closed pipeline gates and interrupted runs. Automatic preview tests sign `opened` and `synchronize` events
 and follow them through ingress, registry, the sealed job and the PR result. They
 cover the missing setting, forks, other senders, repeated and outdated deliveries, pushes within one second, a
-head that moves at each stage or moves and returns, overlapping skip notices, renamed and
-removed projects, PRs of up to 3,000 files, incomplete comparisons and trees
+head or base branch that moves at each stage or moves and returns, overlapping skip notices, renamed and
+removed projects, PRs of up to 3,000 files, interrupted reads, incomplete comparisons and trees
 and the unchanged gates. Chrome checks cover the console at desktop and phone size, by
 keyboard and in both themes. No live GitHub delivery has been tested for these events.
 

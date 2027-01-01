@@ -1,6 +1,7 @@
 """Signed pull request events through ingress, registry, execution and the PR result."""
 
 import json
+from http.client import IncompleteRead
 
 import pytest
 
@@ -338,9 +339,9 @@ def overlap(host, method, newer, lost=False):
     host.answer = delayed
 
 
-def begin_push(host, head, minute, *files):
+def begin_push(host, head, minute, *files, before="0"):
     host.head, host.pushed, host.files = head * 40, f"2026-12-01T10:{minute:02}:00Z", files
-    host.run_id = host.accept(host.push(before="0" * 40))["run_id"]
+    host.run_id = host.accept(host.push(before=before * 40))["run_id"]
     host.step("prepare")
 
 
@@ -409,6 +410,93 @@ def test_third_push_during_the_correction_wins(auto):
     overlap(auto, "PATCH", second)
     auto.step("finish")
     assert "ddddddd" in auto.edits[1] and "ddddddd" in notice(auto)["text"]
+
+
+def heads(host, *answers):
+    """Before each later read of the PR, do the next thing. None makes that read fail."""
+    answer, left = host.answer, list(answers)
+
+    def scripted(path, *args, **kw):
+        if path == "pulls/7" and left:
+            act = left.pop(0)
+            if act is None:
+                raise OSError("private-value")
+            old = host.run_id
+            host.answer = answer
+            act()
+            host.answer, host.run_id = scripted, old
+        return answer(path, *args, **kw)
+
+    host.answer = scripted
+    return left
+
+
+def finish_as(host, run_id):
+    host.run_id = run_id
+    host.step("finish")
+    return host.db.get("run#" + run_id)
+
+
+@pytest.mark.parametrize("first", ["sees b", "fails", "sees a"])
+@pytest.mark.parametrize("second", ["fails", "sees a", "sees a, finished"])
+def test_late_skip_never_erases_the_warning_of_a_later_push(auto, first, second):
+    """Commits a, b and a again in one second. Only b removes a project, and the first a ends last."""
+    docs = changed("README.md")
+    begin_push(auto, "a", 1, *docs, before="9")
+    old = auto.run_id
+    begin_push(auto, "b", 1, *GONE, before="a")
+    newer = auto.run_id
+
+    def publish():
+        auto.head, auto.files = "b" * 40, GONE
+        finish_as(auto, newer)
+        assert "1 registered project removed" in auto.comments[-1]
+
+    latest = []
+
+    def back(finish=False):
+        if not latest:
+            begin_push(auto, "a", 1, *docs, before="b")
+            latest.append(auto.run_id)
+        if finish:
+            finish_as(auto, *latest)
+
+    publish()
+    if first == "sees a":
+        back()
+    left = heads(
+        auto,
+        None if first == "fails" else lambda: None,
+        None if second == "fails" else lambda: back("finished" in second),
+    )
+    run = finish_as(auto, old)
+    assert not left and run["status"] == "succeeded" and len(auto.comments) == 1
+    assert "private-value" not in str(auto.db.table.scan())
+    if second == "sees a, finished":
+        assert "no registered project changed" in auto.edits[1] and "Older" not in auto.edits[1]
+        assert notice(auto)["removed_folders"] == []
+        return
+    assert not auto.edits and "bbbbbbb" in notice(auto)["text"]
+    assert notice(auto)["removed_folders"] == [FOLDER]
+    # The last push still replaces the warning, in place.
+    back(finish=True)
+    assert "no registered project changed" in auto.edits[1] and "Older" not in auto.edits[1]
+    assert len(auto.comments) == 1 and notice(auto)["removed_folders"] == []
+
+
+def test_unknown_head_never_hides_a_new_removal_or_replaces_a_notice(auto):
+    """Two pushes in one second, and GitHub does not tell the head when the second one ends."""
+    begin_push(auto, "a", 1, *changed("README.md"), before="9")
+    auto.step("finish")
+    begin_push(auto, "b", 1, *GONE, before="a")
+    heads(auto, None, None)
+    # The signed commits prove the order, and the removal gets its own comment.
+    assert not finish_as(auto, auto.run_id).get("notification_failed")
+    assert len(auto.comments) == 2 and "bbbbbbb" in auto.comments[1] and not auto.edits
+    begin_push(auto, "c", 1, *changed("README.md"), before="b")
+    heads(auto, None, None)
+    assert finish_as(auto, auto.run_id)["notification_failed"]
+    assert len(auto.comments) == 2 and not auto.edits and "bbbbbbb" in notice(auto)["text"]
 
 
 def test_lost_notice_post_is_not_recorded_as_told(auto):
@@ -592,6 +680,94 @@ def test_incomplete_or_unavailable_comparison_is_refused(auto, count, part, chan
     run = auto.run(auto.push(), "failed")
     assert "complete list of changed files" in run["reason"] and "skipped" not in run
     assert "Comment `pulumi plan`" in auto.comments[-1] and not auto.requests
+
+
+def snapshots(host, change, *numbers):
+    """Change these answers about the PR. Prepare checks it, reads it twice for the diff, checks again."""
+    answer, seen = host.github, []
+
+    def altered(path, body=None):
+        data = answer(path, body)
+        if path == "pulls/7":
+            seen.append(path)
+            if len(seen) in numbers:
+                change(data)
+        return data
+
+    host.github = altered
+
+
+@pytest.mark.parametrize("count", [101, 300, 3000])
+@pytest.mark.parametrize("numbers", [(2, 3), (2,), (3,)])
+def test_diff_against_another_base_branch_is_refused(auto, count, numbers):
+    """The other branch already has one of the two changes. The PR is back before the last check."""
+    auto.files = many(count, *changed(FOLDER + "/__main__.py", OTHER + "/__main__.py"))
+    main, release = auto.base_sha, "f" * 40
+    objects = auto.objects
+
+    def compared(path):
+        if not path.startswith(f"compare/{release}..."):
+            return objects(path)
+        auto.base_sha, auto.files = release, auto.files[:-1]
+        try:
+            return objects(path)
+        finally:
+            auto.base_sha = main
+
+    def retarget(pull):
+        pull["base"].update(ref="release", sha=release)
+        pull["changed_files"] = count - 1
+
+    auto.objects = compared
+    auto.run_id = auto.accept(auto.push())["run_id"]
+    snapshots(auto, retarget, *numbers)
+    assert auto.step("prepare")["folders"] == []
+    run = auto.db.get("run#" + auto.run_id)
+    assert run["status"] == "failed" and "changed while GitHub listed its files" in run["reason"]
+    assert "Comment `pulumi plan`" in auto.comments[-1]
+    assert not auto.requests and not auto.assumes and not auto.db.get("stack#" + IDENTITY)
+
+
+@pytest.mark.parametrize("number", [2, 3])
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        (lambda pull: pull["head"].update(repo={"full_name": "fork/repo"}), "changed while"),
+        (lambda pull: pull["base"].update(repo={"full_name": "other/repo"}), "changed while"),
+        (lambda pull: pull["head"].update(sha="b" * 40), "Head moved"),
+        (lambda pull: pull.update(state="closed"), "Closed PR"),
+        (lambda pull: pull.update(merged=True), "Closed PR"),
+    ],
+)
+def test_diff_of_another_or_closed_pr_is_refused(auto, number, change, reason):
+    auto.run_id = auto.accept(auto.push())["run_id"]
+    snapshots(auto, change, number)
+    assert auto.step("prepare")["folders"] == [] and not auto.requests
+    assert reason in auto.db.get("run#" + auto.run_id)["reason"]
+
+
+@pytest.mark.parametrize("error", [IncompleteRead(b"private-value", 25), TimeoutError("private-value")])
+@pytest.mark.parametrize(
+    "number,part", [(2, "pulls/7"), (3, "pulls/7"), (1, "compare/"), (2, "git/trees/")]
+)
+def test_interrupted_read_of_the_diff_says_what_to_do(auto, error, number, part):
+    auto.files = many(301, *changed(FOLDER + "/__main__.py"))
+    auto.run_id = auto.accept(auto.push())["run_id"]
+    answer, seen = auto.github, []
+
+    def cut(path, body=None):
+        if path.startswith(part):
+            seen.append(path)
+            if len(seen) == number:
+                raise error
+        return answer(path, body)
+
+    auto.github = cut
+    assert auto.step("prepare")["folders"] == [] and not auto.requests and not auto.assumes
+    run = auto.db.get("run#" + auto.run_id)
+    assert run["status"] == "failed" and "complete list of changed files" in run["reason"]
+    assert "Comment `pulumi plan`" in auto.comments[-1]
+    assert "private-value" not in str([auto.comments, auto.db.table.scan()])
 
 
 @pytest.mark.parametrize("field", ["base", "count"])

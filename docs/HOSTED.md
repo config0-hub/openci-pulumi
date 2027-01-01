@@ -315,7 +315,7 @@ Comment commands work either way.
 | No registered project changes | One skip notice. Later pushes update that notice. A push that removes another project posts a new one, because GitHub tells nobody about an edit. If pushes overlap, the notice ends with the result of the latest one |
 | A project file is removed or moved away | The heading counts the removed projects. The result names them and does not preview any. Nothing is destroyed. The notice speaks of its own commit, and a removal does not require a destroy |
 | More than 20 registered projects change or are removed | The run fails, and the heading says **not started**. The text below it counts the projects and names up to 20 removed ones |
-| Over 3,000 files change, GitHub does not return the complete list, or the PR changes while it is read | The run fails with a request to comment. It never previews part of the list |
+| Over 3,000 files change, GitHub does not return the complete list, or the PR or its base branch changes while it is read | The run fails with a request to comment. It never previews part of the list |
 | A target is held by another run | The whole run is skipped, not queued. The reply names the folder and the command to repeat. Earlier previews of the other folders stay valid |
 | GitHub sends the same event again | No second run or result |
 | A push returns to an earlier commit | A new preview, even within the same second. The signed commits before and after the push tell them apart |
@@ -342,6 +342,12 @@ changing its base does not. Draft PRs are previewed like others.
 Each skip notice names its commit. If GitHub does not answer an edit in time and applies
 it later, an older notice can come back until the next push. Compare its commit with the
 PR head.
+
+Two pushes can share one second. Then the live head and the commits before and after each
+push tell which one is later. If they do not, the present notice stays, so it can name an
+older commit until the next push. If GitHub does not return the head, a newly removed
+project can still get its own notice. Otherwise the run keeps its result and sets
+`notification_failed`.
 
 GitHub does not resend a failed delivery by itself. Redeliver it from the webhook
 settings or comment `pulumi plan <folders>`. If one second holds the same push from
@@ -563,7 +569,8 @@ Use consistent reads for the actual run and folder rows.
   status or index entry. Separate `progress` and `summary` sort keys reserve
   the acceptance and terminal PR replies. Each reservation lasts for the run
   retention period. The controller never retries a lost progress POST.
-* Runs started by a push carry `request_source=pull_request` and `event`. They can
+* Runs started by a push carry `request_source=pull_request`, `event` and `before`, the
+  commit before the push or `opened`. They can
   carry `skipped`, `removed_folders` and, like any PR run, `newer_head` or
   `busy_folder`. In a run with `confirm`, `actor` sent the confirmation. It was accepted
   only if the run also has `source_run_id`. `requested_by` names the requester if known.
@@ -576,7 +583,7 @@ Use consistent reads for the actual run and folder rows.
   `last_apply` after the run expires. `prior_apply` holds its previous value while an
   apply runs or its outcome is uncertain. Either can hold `unread_run_id`, the run of an
   earlier apply that could not be read yet. The `skip#<trigger_id>#<repo>#<pr>/meta` row
-  holds the skip notice's comment ID, text, push time and removed folders for 90 days.
+  holds the skip notice's comment ID, text, push time, commits and removed folders for 90 days.
 * API acceptance writes the key reservation and run metadata together. The
   original deterministic request key now holds `api_run_id`. Earlier runs at
   that key remain replayable until expiry. Use the returned run ID for lookups.

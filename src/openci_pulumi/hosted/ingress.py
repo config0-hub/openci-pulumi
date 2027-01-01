@@ -186,6 +186,7 @@ def pull_event(settings, raw):
         "event": data["action"],
         "commit_hash": sha,
         "pushed_at": int(sent),
+        "before": before,
         "actor": actor,
         "notification_target": {"type": "github_pr", "pr_number": pr},
     }

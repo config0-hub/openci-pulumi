@@ -13,7 +13,7 @@ from ..results import Failure, require
 from . import advisory, comments, gates, transport
 from .engine import ResourceRefused
 from .evidence import BINDING
-from .github import COMMENT_LIMIT, GitHub
+from .github import COMMENT_LIMIT, UNREADABLE, GitHub
 from .registry import Conflict, Registry, folder_key, registration
 
 TERMINAL = ("succeeded", "failed", "infrastructure_error")
@@ -152,13 +152,19 @@ def select_changed(git, run):
         run.update(skipped=True)
 
 
-def newer_head(git, run):
-    """Return the live head if it is not the reviewed one. Unknown changes nothing."""
+def live_head(git, run):
+    """Return the head of the PR now, or None if GitHub does not tell."""
     try:
         sha = git.request(f"pulls/{run['notification_target']['pr_number']}")["head"]["sha"]
-    except (Failure, HTTPException, OSError, ValueError, KeyError, TypeError):
+        return sha if re.fullmatch("[0-9a-f]{40}", sha) else None
+    except UNREADABLE:
         return None
-    return sha if sha != run["commit_hash"] and re.fullmatch("[0-9a-f]{40}", sha) else None
+
+
+def newer_head(git, run):
+    """Return the live head if it is not the reviewed one. Unknown changes nothing."""
+    sha = live_head(git, run)
+    return sha if sha != run["commit_hash"] else None
 
 
 def prepare(db, git, run):
@@ -302,6 +308,26 @@ def link(git, reply):
     )
 
 
+def supersedes(git, run, notice, untold):
+    """Tell whether this push is later than the one in the notice. Fail if nothing shows it.
+
+    Two pushes can share one second. Then the live head and the signed commit before each push tell
+    their order. After a push and a push back, the head alone fits the first push and the last one.
+    """
+    pushed = run.get("pushed_at", 0)
+    if "pushed_at" not in notice or notice["pushed_at"] != pushed:
+        return pushed >= notice.get("pushed_at", 0)
+    commit, live = run["commit_hash"], live_head(git, run)
+    if run.get("newer_head") or live not in (None, commit):
+        return False
+    follows, followed = run.get("before") == notice.get("commit_hash"), notice.get("before") == commit
+    if followed and not follows:
+        return False
+    # Without the head, only a new comment is safe. It tells of a removal and replaces no warning.
+    require(live or (follows and not followed and untold), "Latest push unknown")
+    return True
+
+
 def publish_skip(db, git, run, text):
     """Keep one skip notice per PR, so pushes add no noise. Only a newly removed project adds one.
 
@@ -313,14 +339,14 @@ def publish_skip(db, git, run, text):
     pushed, gone = run.get("pushed_at", 0), run.get("removed_folders", [])
     while True:
         notice = db.get(key) or {"pk": key, "sk": "meta"}
-        later = notice.get("pushed_at", 0)
-        # Two pushes can share one second. Then only the live head tells which one is older.
-        if pushed < later or ("pushed_at" in notice and pushed == later and newer_head(git, run)):
+        untold = set(gone) - set(notice.get("removed_folders", []))
+        if not supersedes(git, run, notice, untold):
             return None  # The notice already covers a later push.
         # GitHub tells nobody about an edit, and a newly removed project can matter to its owner.
-        fresh = "comment_id" not in notice or set(gone) - set(notice.get("removed_folders", []))
+        fresh = "comment_id" not in notice or untold
         # Save first, so a slower run for an older push finds this one.
         notice.update(pushed_at=pushed, text=text, expire_ttl=int(time.time()) + 90 * 86400)
+        notice.update(commit_hash=run["commit_hash"], before=run.get("before"))
         if not fresh:
             notice.update(removed_folders=gone)
         try:

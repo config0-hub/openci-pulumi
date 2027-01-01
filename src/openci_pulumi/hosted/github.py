@@ -14,6 +14,16 @@ from ..results import Failure, require
 COMMENT_LIMIT = 60000
 FILE_LIMIT = 3000
 COMPARE_LIMIT = 300  # GitHub names no more files in a comparison of two commits.
+# A read that GitHub refuses, cuts off or answers in another form.
+UNREADABLE = (Failure, ValueError, KeyError, TypeError, HTTPException, OSError)
+DIFF_MOVED = (
+    "The pull request changed while GitHub listed its files. Comment `pulumi plan` with the "
+    "folders to preview"
+)
+DIFF_UNREADABLE = (
+    "GitHub did not return a complete list of changed files. Comment `pulumi plan` with the "
+    "folders to preview"
+)
 
 
 class ClosedPullRequest(Failure):
@@ -157,18 +167,21 @@ class GitHub:
         finally:
             conn.close()
 
+    def registered(self, pull):
+        """Tell whether a PR goes from the registered repository to its registered base branch."""
+        return (
+            pull["head"]["repo"]["full_name"] == self.repo
+            and pull["base"]["repo"]["full_name"] == self.repo
+            and pull["base"]["ref"] == self.settings["base"]
+        )
+
     def pull(self, pr, actor):
         """Return a live PR only if it and the operator are trusted."""
         require(actor in self.settings["operators"], "Unauthorized operator")
         permission = self.request(f"collaborators/{quote(actor, safe='')}/permission")
         require(permission["permission"] in ("admin", "write", "maintain"), "Write access required")
         pull = self.request(f"pulls/{pr}")
-        require(
-            pull["head"]["repo"]["full_name"] == self.repo
-            and pull["base"]["repo"]["full_name"] == self.repo
-            and pull["base"]["ref"] == self.settings["base"],
-            "Untrusted PR",
-        )
+        require(self.registered(pull), "Untrusted PR")
         sha = pull["head"]["sha"]
         require(re.fullmatch("[0-9a-f]{40}", sha), "Invalid commit")
         if pull["state"] == "closed" or pull.get("merged") is True:
@@ -212,12 +225,23 @@ class GitHub:
         """Only for comments of this controller, by the ID that GitHub returned for them."""
         self.request(f"issues/comments/{comment_id}", {"body": text}, "PATCH")
 
-    def diff_range(self, pr):
-        """What the changed file list of a PR depends on."""
-        pull = self.request(f"pulls/{pr}")
-        head, base = pull["head"], pull["base"]
-        source = (head["repo"]["full_name"], base["repo"]["full_name"], base["ref"], base["sha"])
-        return head["sha"], source, pull["changed_files"]
+    def diff_range(self, pr, sha):
+        """Return the base commit and file count of an open, registered PR at this head, or fail.
+
+        Every answer is checked. The base branch can change and change back between two reads.
+        """
+        try:
+            pull = self.request(f"pulls/{pr}")
+            head, registered = pull["head"]["sha"], self.registered(pull)
+            is_open = pull["state"] == "open" and pull.get("merged") is not True
+            found = pull["base"]["sha"], pull["changed_files"]
+        except UNREADABLE:
+            raise Failure(DIFF_UNREADABLE) from None
+        require(head == sha, "Head moved")
+        require(registered, DIFF_MOVED)
+        if not is_open:
+            raise ClosedPullRequest("Closed PR")
+        return found
 
     def tree(self, sha):
         """Map every file of one immutable tree to its mode, type and hash."""
@@ -257,30 +281,18 @@ class GitHub:
 
     def changed_files(self, pr, sha):
         """Return (present, removed) paths of the whole PR diff at this head, or fail. Never return a part of it."""
-        before = self.diff_range(pr)
-        require(before[0] == sha, "Head moved")
-        total = before[2]
+        before = base, total = self.diff_range(pr, sha)
         require(
             type(total) is int and 0 <= total <= FILE_LIMIT,
             f"More than {FILE_LIMIT} files changed. Comment `pulumi plan` with the folders to preview",
         )
         try:
-            found = self.pinned_diff(before[1][-1], sha, total)
-        except (Failure, ValueError, KeyError, TypeError):
+            found = self.pinned_diff(base, sha, total)
+        except UNREADABLE:
             found = None
-        after = self.diff_range(pr)
-        require(after[0] == sha, "Head moved")
         # The base can move under the same head and the same count.
-        require(
-            after == before,
-            "The pull request changed while GitHub listed its files. Comment `pulumi plan` with the "
-            "folders to preview",
-        )
-        require(
-            found is not None,
-            "GitHub did not return a complete list of changed files. Comment `pulumi plan` with the "
-            "folders to preview",
-        )
+        require(self.diff_range(pr, sha) == before, DIFF_MOVED)
+        require(found is not None, DIFF_UNREADABLE)
         return found
 
     def file(self, sha, name):
@@ -297,7 +309,7 @@ class GitHub:
         filename = f".openci_pulumi/pipelines/{path(name)}.yaml"
         try:
             source = self.file(sha, filename)
-        except (Failure, ValueError, KeyError, TypeError, HTTPException, OSError):
+        except UNREADABLE:
             raise Failure(f"Cannot read pipeline `{filename}` at this commit") from None
         data = load_yaml(filename, source)
         try:
