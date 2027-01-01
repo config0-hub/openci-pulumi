@@ -24,6 +24,13 @@ function planned(f){
   if(counts.replace)for(const op of phases)delete counts[op]
   return counts
 }
+// The same words as in the PR. Phases alone never prove how many resources are replaced.
+function risksOf(counts){
+  const known=['delete','replace'].filter(op=>counts[op])
+  const other=Object.keys(counts).filter(op=>destructive(op)&&!known.includes(op)&&counts[op])
+  return [...known,...other.filter(op=>!phases.includes(op)).sort()].map(op=>counts[op]+' to '+op)
+    .concat(other.some(op=>phases.includes(op))?['Replacements, number unknown']:[])
+}
 // Worst result first. The sort keeps the order of equal folders.
 const severity=(f,plan)=>['failed','infrastructure_error'].includes(f.status)||f.uncertain?0:
   f.drift||plan&&Object.keys(planned(f)).some(destructive)?1:plan&&Object.keys(planned(f)).length?2:3
@@ -47,9 +54,7 @@ function describe(run,folders,key){
   for(const f of folders)for(const [op,n] of Object.entries(f.changes||{}))changes[op]=(changes[op]||0)+n
   const counts=plan?{}:changes
   if(plan)for(const f of folders)for(const [op,n] of Object.entries(planned(f)))counts[op]=(counts[op]||0)+n
-  const risks=[]
-  if(plan&&counts.delete)risks.push(counts.delete+' delete'+(counts.delete>1?'s':''))
-  if(plan&&Object.keys(counts).some(op=>op.includes('replace')))risks.push('Replacement')
+  const risks=plan?risksOf(counts):[]
   const risk=risks.length>0
   const expired=plan&&run.pr&&run.review_published&&snapshot>=run.created*1000+3600000
   const unmerged=folders.filter(f=>f.unmerged_apply)

@@ -32,6 +32,7 @@ function notices(r){
     const more=r.removed_count-r.removed_folders.length
     list.push(['triangle-alert',removedLabel(r),`${r.skipped?'Nothing ran. No other registered project changed. ':''}Not previewed: ${r.removed_folders.map(name=>`<code>${esc(name)}</code>`).join(', ')}${more?` and ${more} more`:''}. Nothing was destroyed. Any stacks and resources they have still exist, and the removal does not require a destroy. Only if you no longer want them, destroy them from a commit that still has the project.`])
   }
+  if(r.commit_status_failed)list.push(['info','Commit status not posted','GitHub did not take the result for the merge box. The result comment, the gates and this run are not affected. Check that the GitHub token can write commit statuses.'])
   const unread=unreadHistory(r)
   if(unread.length)list.push(['triangle-alert','Earlier applies could not be read',`Another PR that is not merged may have applied to ${unread.map(name=>`<code>${esc(name)}</code>`).join(', ')}. A new preview checks again. This notice blocks nothing.`])
   return list.map(([icon,title,text])=>`<div class="banner ${icon==='triangle-alert'?'warn':'neutral'}">${ico(icon,20)}<div><h2>${title}</h2><p>${text}</p></div></div>`).join('')
@@ -56,7 +57,8 @@ function detail(r){
     'Head moved. Check the previous run. Do not resubmit while its outcome is uncertain.':used?r.reason+'.':''
   const warning=confirmation?'Confirmation failed':busy||(r.uncertain?'Job outcome uncertain':'')
   const pipeline=r.pipeline?'Pipeline '+r.pipeline+(r.step?', step '+r.step:'')+'. ':''
-  const held=r.busy_folder?'Busy folder: '+r.busy_folder+'. ':r.selection?'The run does not identify the busy target. ':''
+  const holder=r.busy_run?'Held by the '+verbs[r.busy_run.action].toLowerCase()+(r.busy_run.pr?' of PR #'+r.busy_run.pr:'')+'. ':''
+  const held=r.busy_folder?'Busy folder: '+r.busy_folder+'. '+holder:r.selection?'The run does not identify the busy target. ':''
   const selection=(['apply','destroy'].includes(r.action)?'':'Skipped, not queued. ')+
     (r.selection?pipeline+'Selected folders: '+r.selection.join(', ')+'. ':'')+held
   const guidance=confirmation||(busy?
@@ -155,9 +157,9 @@ function targetHistory(r){
   }).join('')}</div>`
 }
 function phrase(counts){
-  const first=['delete','replace','create','update']
+  const first=['delete','replace',...phases,'create','update']
   const ops=[...first,...Object.keys(counts).filter(op=>!first.includes(op)).sort()]
-  return ops.filter(op=>counts[op]).map(op=>phases.includes(op)?`${counts[op]} ${esc(op)} steps`:`${counts[op]} to ${esc(op)}`).join(', ')||'No changes'
+  return ops.filter(op=>counts[op]).map(op=>phases.includes(op)?`${counts[op]} ${esc(op)} steps (number of replaced resources unknown)`:`${counts[op]} to ${esc(op)}`).join(', ')||'No changes'
 }
 function evidence(r){
   const message=r.key!==r.id&&records.get(r.id).failed?`<a class="link" href="${url(r.id)}">Overall run failed</a>`:
@@ -197,7 +199,7 @@ function openHelp(showShortcuts=false){
     <h3>Inspect the target</h3><code class="snippet">pulumi plan &lt;folder&gt;</code><code class="snippet">pulumi drift &lt;folder&gt;</code>
     <p>Preview runs Python. Drift compares recorded state with AWS. A failed check leaves drift unknown.</p>
     <h3>Automatic previews</h3><p>An operator can turn on previews for opened and updated pull requests in the registration. They start only for folders whose project files changed, and they never apply or destroy.</p>
-    <h3>Changes stay on GitHub</h3><p>Review a fresh preview and obtain required approvals. Apply and destroy each require an intent and separate confirmation within ten minutes. Destroy needs a destroy preview. The console cannot authorize or execute changes.</p>
+    <h3>Changes stay on GitHub</h3><p>Review a fresh preview and obtain required approvals. Apply and destroy each need a request and then a separate confirmation within ten minutes. Destroy needs a destroy preview. The console cannot authorize or execute changes.</p>
     <details ${showShortcuts?'open':''}>
       <summary>Keyboard shortcuts${ico('chevron-down')}</summary>
       <dl class="record keyslist">${[['Search','/'],['Move between runs','↑ ↓'],['Open focused item','Enter'],['Return to list or dismiss','Esc'],['Keyboard shortcuts','?']].map(([label,key])=>fact(label,`<kbd>${key}</kbd>`)).join('')}</dl>

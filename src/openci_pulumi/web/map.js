@@ -21,7 +21,7 @@ function repository(repo,runs,i){
   // Historical evidence stays separate from the current state of a target.
   const tally=new Map()
   for(const r of runs){
-    const label=r.uncertain?'Uncertain':r.failed?'Failed':warningLabel(r)||r.finding||r.execution
+    const label=r.uncertain?'Uncertain':r.failed?'Failed':r.risk?'Risky plan':warningLabel(r)||r.finding||r.execution
     const color=r.failed?'bad':warningLabel(r)?'warn':historicalCheck(r)&&r.finding==='Clean'?'neutral':direction[label]
     const key=historicalCheck(r)?'Historical · '+label:label
     if(!tally.has(key))tally.set(key,{color,count:0})
