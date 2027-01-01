@@ -601,8 +601,9 @@ Before you require a context in branch protection:
 * A preview releases its folders before it reports, so a later preview of the same commit can end
   first. The status of the preview that took the folder last stays, for each folder on its own. An
   older run that reports afterwards changes nothing, also if it was interrupted. If both report at
-  once, the last one reads the registry again and corrects GitHub. Only a request that GitHub applies
-  after the controller stopped waiting for it can still show an older result.
+  once, the last one reads the registry again and corrects GitHub. An older status can still stay if
+  GitHub applies a request after the controller stopped waiting for it, or if the controller stops,
+  loses the registry or runs out of time before that correction. Compare its link with the latest result.
 * An earlier result also stays if you preview the same commit again and that run is stopped or
   times out, because only the finalizer without GitHub access ends such a run. Until a new preview
   ends, a green status can then be older than the last request. Check the run in the registry or

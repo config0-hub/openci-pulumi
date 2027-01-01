@@ -15,7 +15,7 @@ from ..results import Failure
 from . import comments
 from .registry import folder_key
 
-KEPT = 50
+KEPT = 25  # With 20 long folder names each, they still fit in one registry row.
 RESERVED = (
     10  # Runs between their refusal and their notice. A crashed one stays until others push it out.
 )
