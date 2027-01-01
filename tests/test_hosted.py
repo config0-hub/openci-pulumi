@@ -39,7 +39,7 @@ def test_api_and_pr_lifecycle(host):
     assert record["pipeline_sha256"] == github.digest([[FOLDER], [OTHER]])
     assert intent["pipeline_step"] == 1 and intent["command_comment_id"] == 3
     confirmed = h.run("pulumi apply confirm " + token)
-    assert h.now >= 15 and "step 2" in h.comments[-1]
+    assert h.now >= 15 and "step 2" in h.shown()
     assert confirmed["step_index"] == 1 and "pipeline_step" not in confirmed
     assert h.db.get("intent#" + token)["used"] is True
     h.run("pulumi apply confirm " + token, "failed")
@@ -54,7 +54,7 @@ def test_api_and_pr_lifecycle(host):
         ExpressionAttributeValues={":pk": "repo#demo"},
     )["Items"]
     assert any(r["run_id"] == confirmed["run_id"] for r in listed)
-    exposed = str([h.db.table.scan(), h.comments, h.requests, h.result])
+    exposed = str([h.db.table.scan(), h.comments, h.edits, h.statuses, h.requests, h.result])
     for secret in ("sensitive-output", "private", h.settings["webhook_secret"]):
         assert secret not in exposed
 
@@ -300,9 +300,13 @@ def test_confirmation_notice_once_even_if_response_lost(host, monkeypatch, actio
         h.comments.append(text)
         raise OSError("sensitive-output")
 
+    def refused(self, number, text):
+        raise Failure("GitHub request failed")
+
     before = len(h.comments)
     with monkeypatch.context() as patch:
         patch.setattr(github.GitHub, "comment", lost_response)
+        patch.setattr(github.GitHub, "edit", refused)
         assert h.step("prepare")["wait"] == seconds + 1
     assert h.db.get("intent#" + token)["consumer"] == h.run_id
     assert not h.accept(event)["created"] and len(h.requests) == 2
@@ -316,7 +320,7 @@ def test_confirmation_notice_once_even_if_response_lost(host, monkeypatch, actio
         assert not h.step("poll", folder=folder)["pending"]
     h.step("finish")
     h.step("finish")
-    assert len(h.comments) == before + 2 and "succeeded" in h.comments[-1]
+    assert len(h.comments) == before + 1 and "succeeded" in h.shown(before)
     assert len(h.mutations) == 1 and "sensitive-output" not in str(h.db.table.scan())
 
 
@@ -409,7 +413,7 @@ def test_after_grace_head_recheck(host):
     h.step("finish")
     assert h.db.get("run#" + h.run_id)["status"] == "failed"
     assert h.db.get("intent#" + token)["used"] is True
-    assert "Head moved" in h.comments[-1] and "pulumi plan " + FOLDER in h.comments[-1]
+    assert "Head moved" in h.shown() and "pulumi plan " + FOLDER in h.shown()
     assert not h.mutations
 
 
@@ -477,7 +481,7 @@ def test_two_checkpoint_pipeline_and_reverse_delete(host):
         h.run(first)
         h.run(f"pulumi {action} confirm " + h.token())
         assert h.mutations[-1] == (expected[0], action)
-        assert h.comments[-1].index(command) < h.comments[-1].index(second)
+        assert h.shown().index(command) < h.shown().index(second)
         h.run(second, "failed")
         assert command in h.comments[-1] and first not in h.comments[-1]
         h.now += 2
@@ -819,8 +823,8 @@ def test_codebuild_rejections(host, monkeypatch, code, attempts, locked):
     h.step("finish")
     assert ("owner" in h.db.get("stack#" + IDENTITY)) is locked
     assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
-    assert ("Do not resubmit" in h.comments[-1]) is locked
-    assert ("not dispatched" in h.comments[-1]) is not locked
+    assert ("Do not resubmit" in h.shown()) is locked
+    assert ("not dispatched" in h.shown()) is not locked
 
 
 def test_controller_abort_notifies_once_after_cleanup(host, monkeypatch):
@@ -1559,7 +1563,7 @@ def test_revalidate_permissions_and_gates(host):
     h.approved = False
     assert not h.step("submit", folder=FOLDER)["pending"]
     h.step("finish")
-    assert "Current approval required" in h.comments[-1]
+    assert "Current approval required" in h.shown()
     assert not h.mutations and len(h.requests) == 6
 
 
@@ -1587,6 +1591,7 @@ def test_unpublished_preview_and_mutation_post_failure(host, monkeypatch):
     host.run("pulumi apply " + FOLDER, "failed")
     two_targets(host)
     monkeypatch.setattr(github.GitHub, "comment", unavailable)
+    monkeypatch.setattr(github.GitHub, "edit", unavailable)
     assert host.run("pulumi apply confirm " + host.token())["notification_failed"]
     assert len(host.mutations) == 1
 
@@ -1720,8 +1725,8 @@ def test_engine_fallback_keeps_uncertain_mutation_locked(host):
     h.step("finish")
     assert h.db.get("stack#" + IDENTITY)["owner"] == h.run_id
     assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
-    assert "sensitive-output" not in str([h.comments, h.db.table.scan()])
-    assert "Do not" in h.comments[-1] and "resubmit" in h.comments[-1] and "lock" in h.comments[-1]
+    assert "sensitive-output" not in str([h.comments, h.edits, h.db.table.scan()])
+    assert "Do not" in h.shown() and "resubmit" in h.shown() and "lock" in h.shown()
 
 
 def test_confirmation_cannot_change_pipeline_or_skip_wait(host):
@@ -1731,12 +1736,12 @@ def test_confirmation_cannot_change_pipeline_or_skip_wait(host):
     assert h.step("prepare")["wait"] >= 15
     assert not h.step("submit", folder=FOLDER)["pending"]
     h.step("finish")
-    assert "Confirmation not ready" in h.comments[-1]
+    assert "Confirmation not ready" in h.shown()
     h.run("pulumi apply pipeline demo")
     h.run_id = h.accept(h.hook("pulumi apply confirm " + h.token()))["run_id"]
     h.now += h.step("prepare")["wait"]
     h.pipeline["steps"].reverse()
     assert not h.step("submit", folder=FOLDER)["pending"]
     h.step("finish")
-    assert "Changed pipeline" in h.comments[-1]
+    assert "Changed pipeline" in h.shown()
     assert len(h.requests) == 2

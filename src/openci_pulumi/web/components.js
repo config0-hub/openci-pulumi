@@ -6,7 +6,7 @@ const brand='<div class="brand">'+$('#bird').innerHTML+'OpenCI</div>'
 const rowIcon=r=>`<span class="type-icon ${r.drift?'dr':'pl'}">${ico(r.drift?'radar':'file-diff',19)}</span>`
 const direction={Completed:'done',Failed:'bad','In progress':'busy',Unknown:'neutral',Clean:'ok',Drifted:'warn'}
 const stackLabel=r=>r.stack?' · Stack '+esc(r.stack):''
-const warningLabel=r=>r.uncertain?'Uncertain':r.risks[0]||(r.expired?'Expired':'')
+const warningLabel=r=>r.uncertain?'Uncertain':r.risks.join(', ')||(r.expired?'Expired':'')
 const runDate=r=>formatDay(r.time)+', '+clock(r.time).slice(0,5)+' UTC'
 const findingLabel=r=>r.finding||warningLabel(r)
 function finding(r){
@@ -52,8 +52,11 @@ function mast(){
     </div></div>`
   themeButton()
 }
+// Requests only ask for a confirmation. They start nothing.
+const mutation=r=>['apply','destroy'].includes(r.action)&&!r.intent
+const whoLabel=r=>people(r).filter(([,name])=>name).map(([label,name])=>label+' '+esc(name)).join('. ')
 const filters={
- runs:[['all','All runs',()=>true],['attention','Needs attention',r=>r.attention],['risk','Risky plans',r=>r.risk],['failed','Failed',r=>r.failed],['busy','In progress',r=>r.running]],
+ runs:[['all','All runs',()=>true],['attention','Needs attention',r=>r.attention],['risk','Risky plans',r=>r.risk],['mutations','Applies and destroys',mutation],['failed','Failed',r=>r.failed],['busy','In progress',r=>r.running]],
  drift:[['all','All targets',()=>true],...['Drifted','Unknown','Clean'].map(key=>[key.toLowerCase(),key,r=>r.finding===key])]
 }
 const more=()=> (isDrift()?[]:[['verb','Run type',[...new Set(rows.map(r=>r.verb))]]]).concat([
@@ -141,7 +144,7 @@ function scopeRows(){
     return terms.every(q=>text.includes(q))
   })
 }
-const quickTitles={attention:'Failed runs, risky or expired plans, unmerged applies, open drift findings',risk:'Plans with destructive changes',unknown:'No conclusive drift evidence',clean:'A successful check explicitly reported no differences'}
+const quickTitles={attention:'Failed runs, risky or expired plans, unmerged applies, open drift findings',risk:'Plans with destructive changes',mutations:'Confirmed or attempted applies and destroys, with who asked and who confirmed',unknown:'No conclusive drift evidence',clean:'A successful check explicitly reported no differences'}
 function pagination(pages){
   const index=state.page
   const visible=[...new Set([0,index-1,index,index+1,pages-1])].filter(n=>n>=0&&n<pages)
@@ -198,7 +201,7 @@ function result(r){
   if(notice)return notice
   if(r.failed)return '<span class="bad">Failed</span>'
   if(r.running)return '<span class="muted">'+(r.status==='accepted'?'Accepted':'Running…')+'</span>'
-  if(r.intent)return '<span>Intent issued</span>'
+  if(r.intent)return '<span>Confirmation requested</span>'
   if(r.skipped)return '<span class="muted">Skipped</span>'
   if(!r.complete)return '<span class="muted">Incomplete</span>'
   if(r.action==='report')return '<span>'+r.folders.reduce((n,f)=>n+f.managed,0)+' managed</span>'
@@ -225,7 +228,8 @@ function runLink(r,label){
 function row(r){
   const drift=isDrift()
   const anchor=label=>runLink(r,label)
-  const target=`<td class="target"><strong>${drift?anchor(esc(r.target)):esc(r.target)}</strong><small>${esc(r.repo)}${stackLabel(r)}</small></td>`
+  const who=mutation(r)?`<small>${whoLabel(r)}</small>`:''
+  const target=`<td class="target"><strong>${drift?anchor(esc(r.target)):esc(r.target)}</strong><small>${esc(r.repo)}${stackLabel(r)}</small>${who}</td>`
   const run=`<td class="run"><div>${rowIcon(r)}<div>${anchor(r.verb)}<small class="mono">${r.id.slice(0,8)}</small>${automatic(r)}</div></div></td>`
   const exec=`<td class="exec">${status(r.execution)}</td>`
   return `<tr data-key="${r.key}">

@@ -18,13 +18,25 @@ from .registry import Conflict, Registry, registration, run_id_for
 
 PULL_EVENTS = ("opened", "synchronize")
 
-HELP = (
+READ_HELP = (
     "openci-pulumi ignored this command. Start in column one and use one line with no trailing newline. "
     "Use `pulumi plan FOLDER`, `pulumi plan --destroy FOLDER`, `pulumi drift FOLDER` or "
-    "`pulumi report FOLDER`. After review use `pulumi apply FOLDER` or `pulumi destroy FOLDER` "
+    "`pulumi report FOLDER`. "
+)
+CHANGE_HELP = (
+    "After review use `pulumi apply FOLDER` or `pulumi destroy FOLDER` "
     "and then `pulumi apply confirm TOKEN` or `pulumi destroy confirm TOKEN`. "
     "For pipelines use `pipeline NAME` in place of FOLDER and add `step N` for a change."
 )
+REVIEW_ONLY_HELP = (
+    "For pipelines use `pipeline NAME` in place of FOLDER. Apply and destroy are off in this "
+    "installation, because its account gate `enable_apply` is off."
+)
+
+
+def usage(settings):
+    """Offer only commands that the account gate allows."""
+    return READ_HELP + (CHANGE_HELP if settings.get("enable_apply") is True else REVIEW_ONLY_HELP)
 
 
 def api(event, settings, raw):
@@ -118,7 +130,7 @@ def webhook(event, settings, raw):
     try:
         parsed = command(comment["body"])
     except Failure:
-        return reject(git, pr, comment["id"], "invalid_command", HELP)
+        return reject(git, pr, comment["id"], "invalid_command", usage(settings))
     return comment["id"], dict(
         parsed,
         commit_hash=sha,

@@ -52,6 +52,11 @@ ERRORS = {
 }
 
 
+# The job reports these before Pulumi starts to change anything. Only "stack locked" is no proof of
+# that, because a lock error from the state export after an update gets the same label.
+UNCHANGED_FAILURES = ("Bootstrap failed", "wrong session", "state changed", "stack locked")
+
+
 def validate(job, result):
     action = job["action"]
     require(

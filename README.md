@@ -61,7 +61,10 @@ operation, public type or folder, or show only deletes and replacements. **Needs
 attention** keeps a drift finding until a newer check of that same folder settles it.
 Drift shows the latest check for each repository folder. Select an older tile
 to compare evidence or open Target history. Missing or failed checks cannot
-prove clean drift. A run that removes projects shows how many and names up to 20.
+prove clean drift. **Applies and destroys** lists each confirmed or attempted change with who
+asked, who confirmed, its outcome and Pulumi's native counts. The risk of a plan uses the same
+words as the PR, such as `1 to delete, 1 to replace`. PR comments have no link to the console,
+because it only answers on your own computer. A run that removes projects shows how many and names up to 20.
 A rejected confirmation shows who attempted it. Only GitHub handles approvals and
 confirmations.
 

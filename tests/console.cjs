@@ -48,6 +48,17 @@ async function check(browser,mobile){
   }
   if(process.argv[3]==='people'){
     const [request,good,replay]=process.argv.slice(4)
+    await page.goto(base)
+    await click('[data-group=mutations]')
+    assert.equal(await loc('.leaf').count(),2)
+    assert.match(await loc('.leaf[data-key="'+good+'"]').innerText(),/Requested by ci-service\. Confirmed by ci-service/)
+    await shot('applies-map')
+    await click('[data-layout=list]')
+    assert.deepEqual(await loc('tbody tr').evaluateAll(rows=>rows.map(r=>r.dataset.key)),[replay,good])
+    assert.match(await loc('[data-key="'+good+'"]').innerText(),/Requested by ci-service\. Confirmed by ci-service[\s\S]*Completed/)
+    assert.match(await loc('[data-key="'+replay+'"]').innerText(),/Confirmation attempted by second-operator[\s\S]*Failed/)
+    assert.equal(await loc('tbody button, tbody form').count(),0)
+    await shot('applies')
     for(const [id,shown,hidden] of [
       [request,/Requested by\s+ci-service/i,/Confirm(ed|ation attempted) by/i],
       [good,/Requested by\s+ci-service\s+Confirmed by\s+ci-service/i,/attempted/i],
@@ -193,7 +204,7 @@ async function check(browser,mobile){
     await click('[data-layout=list]')
     const text=id=>loc('[data-key="'+id+'"]').innerText()
     assert.match(await text(plan),/Automatic/)
-    assert.match(await text(plan),/2 deletes[\s\S]*Unmerged PR/)
+    assert.match(await text(plan),/2 to delete, 1 to replace[\s\S]*Unmerged PR/)
     assert.match(await text(skipped),/Skipped/)
     assert.doesNotMatch(await text(skipped),/Incomplete/)
     await shot('results-list')
@@ -460,14 +471,14 @@ async function check(browser,mobile){
   assert.equal(await loc('tbody tr').count(),2)
   const warnings=async()=>{
     const copy=await loc('.next button').getAttribute('data-copy')
-    return copy.split('\n').filter(line=>/delete|Replacement|expired/i.test(line))
+    return copy.split('\n').filter(line=>/ to (delete|replace)|expired/i.test(line))
   }
   await click('tbody .open')
-  assert.deepEqual(await warnings(),['1 delete'])
+  assert.deepEqual(await warnings(),['1 to delete'])
   await page.goBack()
   await loc('tbody .open').last().click()
-  assert.deepEqual(await warnings(),['1 delete','Replacement','Preview expired'])
-  for(const [index,label] of ['Replacement','1 delete'].entries()){
+  assert.deepEqual(await warnings(),['1 to delete','1 to replace','Preview expired'])
+  for(const [index,label] of ['1 to replace','1 to delete'].entries()){
     await loc('.summary a').nth(index).click()
     await loc('.detailtitle h1:has-text("examples/")').waitFor()
     assert.deepEqual(await warnings(),[label,'Preview expired'])
@@ -478,7 +489,7 @@ async function check(browser,mobile){
   await click('[data-act=clear]')
   await search.fill('plan demo')
   await click('tbody .open')
-  assert.doesNotMatch(await loc('.next button').getAttribute('data-copy'),/delete|Replacement|Preview expired/i)
+  assert.doesNotMatch(await loc('.next button').getAttribute('data-copy'),/ to (delete|replace)|Preview expired/i)
   await click('#back')
   await click('[data-act=clear]')
   await click('[data-act=filters]')

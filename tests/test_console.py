@@ -567,9 +567,7 @@ def test_rejected_confirmation_is_only_an_attempt(console, host):
     assert "requested_by" not in view
     if os.getenv("PLAYWRIGHT_PATH"):
         ids = [run["run_id"] for run in (request, good, replay)]
-        subprocess.run(
-            ["node", "tests/console.cjs", console, "people", *ids], check=True, timeout=90
-        )
+        subprocess.run(["node", "tests/console.cjs", console, "people", *ids], check=True, timeout=90)
 
 
 def test_unchanged_preview_keeps_the_unmerged_notice(host):
@@ -638,3 +636,18 @@ def test_malformed_unmerged_apply_is_dropped(change):
 def test_browser_results(console, result_runs):
     ids = [result_runs[name]["run_id"] for name in ("drift", "plan", "skipped", "failed", "clean")]
     subprocess.run(["node", "tests/console.cjs", console, "results", *ids], check=True, timeout=90)
+
+
+def test_busy_holder_and_lost_commit_status(host):
+    host.run("pulumi plan " + FOLDER)
+    run = host.run("pulumi plan " + FOLDER)
+    run.update(reason="Target busy", busy_folder=FOLDER, commit_status_failed=True)
+    run.update(busy_run=dict(action="apply", pr_number=5, ended=False, private="value"))
+    host.db.put(run)
+    view = next(r for r in snapshot(host.db.table, "demo")["runs"] if r["id"] == run["run_id"])
+    assert view["busy_run"] == {"action": "apply", "pr": 5} and view["commit_status_failed"] is True
+    for bad in ("private", dict(action="private"), None):
+        run["busy_run"] = bad
+        host.db.put(run)
+        views = {r["id"]: r for r in snapshot(host.db.table, "demo")["runs"]}
+        assert "busy_run" not in views[run["run_id"]]

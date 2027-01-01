@@ -158,7 +158,7 @@ def test_mutation_names_requester_and_confirmer(host, action):
     host.run(f"pulumi {action} {FOLDER}")
     event = host.hook(f"pulumi {action} confirm {host.token()}", "second-operator")
     run = host.run(event)
-    text = host.comments[-1]
+    text = host.shown()
     assert head(text) == f"## ✅ Pulumi {action} of `{FOLDER}` finished"
     assert "Requested by ci-service. Confirmed by second-operator." in text
     assert "Pulumi reported update 1" in text and "author" not in text
@@ -173,6 +173,24 @@ def test_progress_becomes_final_without_a_second_post(host):
     assert "#issuecomment-2" in host.edits[1]
 
 
+def lose_result(host, monkeypatch):
+    """The prompt is gone and GitHub refuses the result. Only the progress note works."""
+    prompt, post, edit = len(host.comments), github.GitHub.comment, github.GitHub.edit
+
+    def refuse_result(self, pr, text):
+        if "accepted" not in text:
+            raise github.Failure("GitHub request failed")
+        return post(self, pr, text)
+
+    def refuse_prompt(self, number, text):
+        if number == prompt or ("accepted" not in text and text.startswith("##")):
+            raise OSError("private-value")
+        return edit(self, number, text)
+
+    monkeypatch.setattr(github.GitHub, "comment", refuse_result)
+    monkeypatch.setattr(github.GitHub, "edit", refuse_prompt)
+
+
 @pytest.mark.parametrize("broken", ["edit", "summary"])
 def test_progress_edit_never_changes_the_outcome(host, monkeypatch, broken):
     host.run("pulumi plan " + FOLDER)
@@ -185,14 +203,7 @@ def test_progress_edit_never_changes_the_outcome(host, monkeypatch, broken):
 
         monkeypatch.setattr(github.GitHub, "edit", lost)
     else:
-        post = github.GitHub.comment
-
-        def fail_result(self, pr, text):
-            if text.startswith("##"):
-                raise OSError("private-value")
-            return post(self, pr, text)
-
-        monkeypatch.setattr(github.GitHub, "comment", fail_result)
+        lose_result(host, monkeypatch)
     run = host.run(event)
     assert run["status"] == "succeeded" and len(host.mutations) == 1
     assert bool(run.get("notification_failed")) is (broken == "summary")
@@ -207,7 +218,7 @@ def test_interrupted_run_says_unknown(host):
     host.now += host.step("prepare")["wait"]
     assert host.step("submit", folder=FOLDER)["pending"]
     host.step("abort")
-    text = host.comments[-1]
+    text = host.shown()
     assert head(text) == f"## ❔ Pulumi apply of `{FOLDER}`: result unknown"
     assert "Do not resubmit" in text and "pulumi plan" not in text
 
@@ -219,7 +230,10 @@ def test_busy_read_is_skipped_and_never_queued(host):
     run = host.run("pulumi plan pipeline demo", "failed")
     text = host.comments[-1]
     assert "not started" in head(text) and run["busy_folder"] == OTHER
-    assert f"Skipped, not queued. Another run holds `{OTHER}`" in text
+    assert (
+        f"Skipped, not queued. Another run, the report of [PR #7](https://github.com/{host.settings['repo']}/pull/7), holds `{OTHER}`"
+        in text
+    )
     assert "`pulumi plan pipeline demo`" in text and "Do not resubmit" in text
     assert host.db.get("stack#pulumistate/settings")["owner"] == owner
     assert "owner" not in (host.db.get("stack#" + IDENTITY) or {})
@@ -458,7 +472,7 @@ def test_rejected_confirmation_names_who_tried(host, action):
     assert "Requested by ci-service." in host.comments[-1]
     token = host.token()
     host.run(f"pulumi {action} confirm {token}")
-    assert "Requested by ci-service. Confirmed by ci-service." in host.comments[-1]
+    assert "Requested by ci-service. Confirmed by ci-service." in host.shown()
     # A replay, and a token that never existed.
     for used in (token, "0" * 8):
         host.run(host.hook(f"pulumi {action} confirm {used}", "second-operator"), "failed")
@@ -479,9 +493,7 @@ def test_expired_confirmation_names_both_people(host):
     intent["expires_at"] = 1
     host.db.put(intent)
     host.run(event, "failed")
-    assert (
-        "Requested by ci-service. Confirmation attempted by second-operator." in host.comments[-1]
-    )
+    assert "Requested by ci-service. Confirmation attempted by second-operator." in host.comments[-1]
 
 
 def finished(action, *rows, **extra):
@@ -564,7 +576,7 @@ def test_progress_of_an_uncertain_apply_is_never_called_ended(host, monkeypatch,
     host.run("pulumi plan " + FOLDER)
     host.run("pulumi apply " + FOLDER)
     event = host.hook("pulumi apply confirm " + host.token())
-    start, post = host.start, github.GitHub.comment
+    start = host.start
 
     def lost(**request):
         reply = start(**request)
@@ -572,18 +584,13 @@ def test_progress_of_an_uncertain_apply_is_never_called_ended(host, monkeypatch,
             raise OSError("private-value")
         return reply
 
-    def refuse(self, pr, text):
-        if text.startswith("##"):
-            raise OSError("private-value")
-        return post(self, pr, text)
-
     monkeypatch.setattr(host, "start", lost)
     if not posted:
-        monkeypatch.setattr(github.GitHub, "comment", refuse)
+        lose_result(host, monkeypatch)
     run = host.run(event, "infrastructure_error")
     assert host.db.get("stack#" + IDENTITY)["owner"] == run["run_id"]
-    text = host.edits[max(host.edits)]
-    assert "apply result unknown" in text and "Do not resubmit" in text
+    text = host.shown()
+    assert "result unknown" in text and "Do not resubmit" in text
     assert "ended" not in text and "private-value" not in text
     assert ("could not be posted" in text) is (not posted)
 
@@ -592,14 +599,7 @@ def test_progress_after_a_lost_failure_says_failed(host, monkeypatch):
     host.run("pulumi plan " + FOLDER)
     host.run("pulumi apply " + FOLDER)
     event = host.hook("pulumi apply confirm " + host.token())
-    post = github.GitHub.comment
-
-    def refuse(self, pr, text):
-        if text.startswith("##"):
-            raise OSError("private-value")
-        return post(self, pr, text)
-
-    monkeypatch.setattr(github.GitHub, "comment", refuse)
+    lose_result(host, monkeypatch)
     host.fail.add(IDENTITY)
     host.run(event, "failed")
     text = host.edits[max(host.edits)]
@@ -644,7 +644,9 @@ def test_compact_result_always_fits(types, failing, pipeline):
     assert f"{(types or 1) * good} to delete" in head(text)
     assert "300 registered projects removed" in head(text)
     assert all(f"**`{name}`**" in text for name in names)
-    assert f"openci-pulumi **plan {run['status']}** · `{run['run_id']}` at `{run['commit_hash']}`" in text
+    assert (
+        f"openci-pulumi **plan {run['status']}** · `{run['run_id']}` at `{run['commit_hash']}`" in text
+    )
     assert "incomplete review cannot authorize" in text and "**Next:**" in text
     assert ("Do not resubmit" in text) is bool(failing)
     assert "280 more removed projects" in text and "pulumi apply" not in text
@@ -655,7 +657,11 @@ def test_compact_result_always_fits(types, failing, pipeline):
     assert f"{types * 20 - len(shown)} of {types * 20} change groups are not shown" in text
     links = [line for line in text.splitlines() if "[`Pulumi.yaml`]" in line]
     assert all(line.endswith("config.yaml)") for line in links)
-    missing = [f"- Details and file links of {20 - len(links)} folders are not shown."] if len(links) < 20 else []
+    missing = (
+        [f"- Details and file links of {20 - len(links)} folders are not shown."]
+        if len(links) < 20
+        else []
+    )
     assert [line for line in text.splitlines() if "file links of" in line] == missing
     notices = sum(line.startswith("> - `") for line in text.splitlines())
     assert notices == 2 * good or f"{2 * good - notices} of {2 * good} earlier applies" in text

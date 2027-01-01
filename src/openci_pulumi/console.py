@@ -13,7 +13,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .hosted import evidence
-from .hosted.comments import PR_STATES, REMOVED_LIMIT, confirmed
+from .hosted.comments import NAMES, PR_STATES, REMOVED_LIMIT, confirmed
 from .hosted.engine import FINALIZER_ERRORS
 from .hosted.gates import USED_TOKEN
 from .hosted.github import folders, path
@@ -102,6 +102,16 @@ def removed_view(names):
     if not isinstance(names, list) or len({path(name) for name in names}) != len(names):
         raise Failure("Invalid removed folders")
     return {"removed_folders": names[:REMOVED_LIMIT], "removed_count": len(names)}
+
+
+def busy_view(found):
+    """Name the kind and PR of the run that held the folder. Older rows do not have them."""
+    if not isinstance(found, dict) or found.get("action") not in NAMES:
+        return None
+    view = {"action": found["action"]}
+    if type(found.get("pr_number")) is int and found["pr_number"] > 0:
+        view["pr"] = found["pr_number"]
+    return view
 
 
 def folder_view(run, name, row):
@@ -197,6 +207,8 @@ def run_view(table, run, now):
             result["selection"] = folders(run["selection"])
         if run.get("busy_folder"):
             result["busy_folder"] = path(run["busy_folder"])
+            if holder := busy_view(run.get("busy_run")):
+                result["busy_run"] = holder
     elif run.get("reason") == USED_TOKEN:
         result["reason"] = USED_TOKEN
     elif (
@@ -234,6 +246,8 @@ def run_view(table, run, now):
                 result["skipped"] = True
     if run.get("notification_failed") is True:
         result["notification_failed"] = True
+    if run.get("commit_status_failed") is True:
+        result["commit_status_failed"] = True
     if run.get("review_published") is True:
         result["review_published"] = True
     return result

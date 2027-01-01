@@ -5,7 +5,7 @@ from collections import Counter
 from datetime import datetime, timezone
 
 from .engine import FINALIZER_ERRORS
-from .evidence import COMMAND_ERRORS
+from .evidence import COMMAND_ERRORS, UNCHANGED_FAILURES
 from .github import COMMENT_LIMIT
 
 PREVIEW = {"apply": "plan", "destroy": "plan_destroy"}
@@ -33,11 +33,63 @@ REMOVED_LIMIT = 20
 # Room for the headings and omission counts around the optional entries of a compact result.
 COMPACT_MARGIN = 2000
 FAILED, DESTRUCTIVE, CHANGED, UNCHANGED = range(4)
+# What to check for each published failure category or refusal, by how its reason starts.
+CAUSES = {
+    "access denied": "Check the permissions, resource policies and key grants of the registered role.",
+    "stack not found": "Check that the stack is initialized in the registered backend prefix and that "
+    "the registered project and stack names match it.",
+    "incomplete state": "Check the stack for pending operations, failed initialization and unfinished "
+    "deletions. An operator must reconcile them first.",
+    "wrong session": "Check the registered roles and the account they belong to.",
+    "Unregistered folder": "Check the spelling. Only an operator can add a folder to the registration.",
+    "Registration changed": "An operator changed the registration while this run was starting.",
+    "Target changed": "An operator changed the registration while this run was starting.",
+    "Repeated target": "Two selected folders share one target. Ask an operator to check the registration.",
+    "Write access required": "Ask a repository admin for write access.",
+    "Unauthorized operator": "Ask an operator to register this account.",
+    "Closed PR": "Reopen the pull request first.",
+    "Invalid checkpoint": "Use a step number from the current pipeline preview.",
+    "Bootstrap failed": "Check that the job can download the pinned packages and has enough disk space.",
+}
+CATEGORY_ONLY = (
+    "Only the kind of failure is published, because Pulumi's own text can contain secrets. "
+    "Pulumi can have reported more than one error."
+)
+INTERRUPTED = "Workflow interrupted. An engine job may still be running"
+# The job reports this one for the export after an update too. So it does not prove an early end.
+LOCKED = "stack locked"
+USED = "This confirmation was used."
+UNFOLLOWED = (
+    "**This notice will not change.** Too many skipped previews of this pull request still wait for a "
+    "result. A later result gets its own comment here."
+)
+USED_TOKEN = "Token already used. Do not resubmit. Check the previous run"
+DOING = {
+    "plan": "Planning",
+    "plan_destroy": "Planning a destroy of",
+    "drift": "Checking drift of",
+    "report": "Reporting on",
+}
+STILL_BUSY = "If the folder stays busy, check that run and its engine job with an operator. Do not clear its lock."
 PR_STATES = {
     "open": "Open, not merged.",
     "closed": "Closed without merging.",
     "unknown": "Its merge status could not be checked, so it may be merged by now.",
 }
+
+
+# What the comment of a request keeps when it shows progress or a result.
+RECORDED = (
+    "intent_id",
+    "token",
+    "expires_at",
+    "pipeline",
+    "step_index",
+    "action",
+    "folders",
+    "source_run_id",
+    "commit_hash",
+)
 
 
 def read_command(verb, selection):
@@ -307,7 +359,9 @@ def unmerged(repo, action, rows, room=None):
         kept = fit([text for _, text in sorted(entries, key=lambda entry: entry[0])], room)
     lines += kept
     if len(kept) < len(entries):
-        lines.append(f"- {len(entries) - len(kept)} of {len(entries)} earlier applies are not listed here.")
+        lines.append(
+            f"- {len(entries) - len(kept)} of {len(entries)} earlier applies are not listed here."
+        )
     lines.append("")
     if action in ("destroy", "plan_destroy"):
         lines.append(
@@ -340,20 +394,60 @@ def unread(rows):
 
 
 def guidance(run, rows, settings=None):
+    """Return what to do after a failed run. Say so if it used up its confirmation."""
+    text = advice_for(run, rows, settings)
+    if run["action"] in GRACE and confirmed(run) and USED not in text:
+        return f"{USED} {text}".strip()
+    return text
+
+
+def renew(run, selection, settings, lead="Run", *, planned=False):
+    """Say how to get a new confirmation, or which closed gate refuses one."""
+    if closed := gates_closed(run, run.get("selection", []), settings)[1]:
+        return closed
+    request = f"`{request_command(run['action'], selection)}` gives you a new confirmation."
+    if planned:
+        return f"Then {request}"
+    return f"{lead} `{plan_command(run['action'], selection)}` and review it. Then {request}"
+
+
+def advice_for(run, rows, settings):
     action = run["action"]
     reasons = {run.get("reason"), *(row.get("reason") for row in rows)}
     checkpoint = run.get("checkpoint") or {}
     selection = checkpoint or run
     if "confirm" in run and not checkpoint:
         selection = {"folders": run.get("selection")}
+    busy = run.get("busy_run") or {}
     if "Target busy" in reasons and action not in GRACE:
-        held = f"`{run['busy_folder']}`" if run.get("busy_folder") else "a selected folder"
         # Automatic and manual reads share one rule. Nothing waits for the lock.
-        return (
-            f"Skipped, not queued. Another run holds {held}. After that run posts its final result, "
-            f"comment `{again(run, selection)}`. Do not resubmit or clear locks while its outcome "
-            "is uncertain. Check the owning run and engine job with an operator."
+        return f"Skipped, not queued. {holder(run)} comment `{again(run, selection)}`. " + (
+            STILL_BUSY
+            if busy.get("releasing")
+            else "Do not resubmit or clear locks while its outcome is uncertain. "
+            "Check the owning run and engine job with an operator."
         )
+    if "Target busy" in reasons and busy.get("same_confirmation"):
+        return (
+            f"Another comment with this same confirmation came first. Its run holds "
+            f"`{run['busy_folder']}`. Do not confirm again. Check that run and wait for its result on "
+            "this pull request."
+        )
+    if "Target busy" in reasons:
+        text = f"{holder(run)} run `{plan_command(action, selection)}` and review it. "
+        text += gates_closed(run, run.get("selection", []), settings)[1] or (
+            f"Then `{request_command(action, selection)}` gives you a new confirmation."
+        )
+        if run.get("confirm_unused"):
+            text += " This confirmation was not used, but it can expire or be replaced while you wait."
+        elif "confirm" in run:
+            text += (
+                " This run did not use the confirmation, but another one can have. "
+                "Check the earlier runs before you confirm again."
+            )
+        if busy.get("releasing"):
+            return f"{text} {STILL_BUSY}"
+        return f"{text} Do not resubmit or clear locks while the outcome of that run is uncertain."
     if run.get("incomplete") and not reasons - {None}:
         plan = f"pulumi plan{' --destroy' if action == 'plan_destroy' else ''}"
         if run.get("pipeline"):
@@ -364,7 +458,9 @@ def guidance(run, rows, settings=None):
         if len(rows) > 1:
             return f"Preview fewer folders in one command, such as `{plan} {rows[0]['folder']}`."
         return f"Split this change into smaller ones, then run `{plan_command(action, run)}`."
-    lock_issue = reasons & {"Target busy", "stack locked", "Lock lost"}
+    if advice := file_advice(run):
+        return f"{advice} Then run `{again(run, selection)}`."
+    lock_issue = reasons & {LOCKED, "Lock lost"}
     if run["status"] == "infrastructure_error" and not lock_issue:
         errors = [row for row in rows if row["status"] == "infrastructure_error"]
         # Match release's fallback for older rows. Abort omits rows even after dispatch.
@@ -375,10 +471,13 @@ def guidance(run, rows, settings=None):
                 "Check the controller run and correct the cause before making a new request."
             )
     if run["status"] == "infrastructure_error" or lock_issue:
-        return (
+        text = (
             "Check the owning run and engine job with an operator. "
             "Do not resubmit or clear locks while the outcome is uncertain."
         )
+        if run["status"] == "failed" and LOCKED in reasons and action in GRACE and confirmed(run):
+            text += " " + renew(run, selection, settings, "After the operator has settled it, run")
+        return text
     if "Head moved" in reasons and run.get("request_source") == "pull_request":
         return (
             "This result does not cover the new commit, which gets its own automatic preview. "
@@ -406,52 +505,161 @@ def guidance(run, rows, settings=None):
             return f"Run `{read_command(action, selection)}` on this PR at the new head."
         plan = plan_command(action, selection)
         advice = f"Run `{plan}` on this PR and review the fresh preview."
+        if confirmed(run):
+            advice += f" {renew(run, selection, settings, planned=True)}"
         if "Replan after current checkpoints" in reasons:
             return advice
         if checkpoint.get("step_index", 1) > 1:
             # Any closed gate of the pipeline also refuses its first step.
             if closed_gates := gates_closed(run, run.get("selection", []), settings)[1]:
-                return f"{advice} {closed_gates}"
+                return advice if confirmed(run) else f"{advice} {closed_gates}"
             first = request_command(action, dict(checkpoint, step_index=1))
             advice += f" If earlier checkpoints are missing or invalid, restart with `{first}`."
         return advice
-    if reasons.intersection(COMMAND_ERRORS.values()):
-        advice = "Check `__main__.py` at this commit for syntax, imports and provider errors."
-        if action == "apply":
-            advice += " Reconcile any partial changes first."
-        return advice + " Reproduce privately in an isolated preview."
-    if action in GRACE and any(row.get("dispatch_possible") for row in rows):
-        return "Check for partial changes and reconcile state before a new preview."
-    if reasons & {"Engine job failed", "Pulumi job failed", *FINALIZER_ERRORS}:
+    if any("Current approval required" in str(reason) for reason in reasons):
+        if not confirmed(run):
+            return "Get that approval, then repeat this comment while the preview is current."
+        closed = gates_closed(run, run.get("selection", []), settings)[1]
+        request = f"Get that approval, then run `{request_command(action, selection)}`."
+        return f"{USED} {closed or request}"
+    causes = {}
+    if not rows and (advice := known(run.get("reason"))):
+        causes[advice] = []
+    for row in rows:
+        if advice := cause(run, row):
+            causes.setdefault(advice, []).append(f"`{row['folder']}`")
+    if not causes:
+        text = ""
+    elif len(causes) == 1:
+        text = next(iter(causes)) + " "
+    else:
+        text = "".join(f"\n- {', '.join(names)}: {advice}" for advice, names in causes.items()) + "\n\n"
+    if action not in GRACE:
+        return f"{text}Then run `{again(run, selection)}`." if causes else ""
+    if confirmed(run) and untouched(run, rows):
+        return f"{text}{USED} {renew(run, selection, settings)}"
+    if not rows or untouched(run, rows):
+        return f"{text}Then repeat the command." if text else ""
+    return f"{text}Check for partial changes and reconcile state before a new preview."
+
+
+def cause(run, row):
+    """Return what to check after one failed folder, from its published category."""
+    reason = row.get("reason")
+    if reason in COMMAND_ERRORS.values():
+        url = f"https://github.com/{run['repo_name']}/blob/{run['commit_hash']}/{row['folder']}/__main__.py"
+        return (
+            f"Check [`__main__.py`]({url}) at this commit for syntax, imports and provider errors. "
+            "Reproduce privately in an isolated preview."
+        )
+    if reason in ("Engine job failed", "Pulumi job failed", *FINALIZER_ERRORS):
         return "Check the engine job, pinned dependencies and stack setup privately."
-    return ""
+    return known(reason)
+
+
+def known(reason):
+    """Return the advice for a fixed reason. Some reasons end with the names they apply to."""
+    return next((text for start, text in CAUSES.items() if str(reason).startswith(start)), "")
+
+
+def file_advice(run):
+    """Tell apart what a push corrects, what GitHub did not return and what an operator changed."""
+    reasons = run.get("reasons") or [run.get("reason") or ""]
+    if "reasons" not in run and not reasons[0].startswith(
+        ("Cannot read pipeline `", "Pipeline `", "Invalid YAML in `")
+    ):
+        return ""
+    unread = [text for text in reasons if "Cannot read " in text]
+    changed = [text for text in reasons if text.endswith("Target changed")]
+    parts = []
+    if len(unread) + len(changed) < len(reasons):
+        parts.append("Correct the named files and push.")
+    if unread:
+        parts.append(
+            "Push a file that is missing at this commit. If it exists, GitHub did not return it this time."
+        )
+    if changed:
+        parts.append(CAUSES["Target changed"])
+    if any("Invalid YAML in " in text for text in reasons):
+        parts.append("A file with invalid YAML shows only its first error, so more can follow.")
+    return " ".join(parts)
+
+
+def holder(run):
+    """Name the run that holds the folder, as far as its record says, and what to wait for."""
+    held = f"`{run['busy_folder']}`" if run.get("busy_folder") else "a selected folder"
+    found = run.get("busy_run") or {}
+    who = "Another run"
+    if found.get("action") in NAMES:
+        who += f", the {NAMES[found['action']]}"
+        if number := found.get("pr_number"):
+            who += f" of [PR #{number}](https://github.com/{run['repo_name']}/pull/{number})"
+        who += ","
+    if found.get("releasing"):
+        return f"{who} held {held}. It has ended and is releasing that folder now. After that,"
+    if found.get("ended"):
+        return (
+            f"{who} holds {held}. It ended without a certain result, so an operator must reconcile it "
+            "first. After that,"
+        )
+    return f"{who} holds {held}. After that run posts its final result,"
+
+
+def unsure(run):
+    """Tell whether an earlier run can have used the same token. Then say nothing that sounds final."""
+    return (
+        run.get("reason") == USED_TOKEN
+        or (run.get("busy_run") or {}).get("same_confirmation") is True
+        or ("confirm" in run and run.get("reason") == "Head moved" and not run.get("selection"))
+    )
+
+
+def untouched(run, rows):
+    """Tell whether it is proven that this apply or destroy changed nothing."""
+    if run["action"] not in GRACE or run["status"] == "succeeded":
+        return False
+    if not rows:
+        return run.get("failure_stage") == "prepare"
+    return all(
+        row["status"] not in ("succeeded", "running")
+        and (
+            not row.get("dispatch_possible", bool(row.get("execution_id")))
+            or (
+                row["status"] == "failed"
+                and row.get("reason") in UNCHANGED_FAILURES
+                and row["reason"] != LOCKED
+            )
+        )
+        for row in rows
+    )
 
 
 def again(run, selection):
     """The read command that repeats this request, or its form if nothing was selected yet."""
     if not selection.get("pipeline") and not selection.get("folders"):
         selection = {"folders": ["FOLDER"]}
-    if run["action"] in PREVIEW.values():
-        return plan_command(run["action"], selection)
-    return read_command(run["action"], selection)
+    if run["action"] in ("drift", "report"):
+        return read_command(run["action"], selection)
+    return plan_command(run["action"], selection)
 
 
 def gates_closed(run, folders, settings):
     """Return the folders that no apply or destroy can follow, and one reason per closed gate."""
     verb = "apply" if run["action"] in ("plan", "apply") else "destroy"
+    account = settings is not None and settings.get("enable_apply") is not True
     refused = [
         name
         for name in folders
-        if settings is not None
-        and (
-            settings.get("enable_apply") is not True
-            or settings["targets"].get(name, {}).get(verb) is not True
-        )
+        if settings is not None and (account or settings["targets"].get(name, {}).get(verb) is not True)
     ]
     # Prepare read this gate from the repository at the commit of this run.
     blocked = [name for name in folders if name in run.get("blocked_folders", [])]
     reasons = []
-    if refused:
+    if refused and account:
+        reasons.append(
+            f"The registration does not allow {verb} for any folder. Its account gate `enable_apply` is off."
+        )
+    elif refused:
         names = ", ".join(f"`{name}`" for name in refused)
         reasons.append(f"The registration does not allow {verb} for {names}.")
     if blocked:
@@ -463,6 +671,20 @@ def gates_closed(run, folders, settings):
     return {*refused, *blocked}, " ".join(reasons)
 
 
+def review_only(run, rows, settings):
+    """Say before the review that no change can follow it, and which gate decides that."""
+    if run["action"] not in PREVIEW.values() or not rows:
+        return ""
+    stopped, reasons = gates_closed(run, [row["folder"] for row in rows], settings)
+    if not stopped:
+        return ""
+    if len(stopped) == len(rows):
+        return f"**Review only.** {reasons}"
+    if run.get("pipeline"):
+        return f"**Review only.** {reasons} Each pipeline step needs these gates, so no step can run."
+    return f"**Review only for {', '.join(f'`{r["folder"]}`' for r in rows if r['folder'] in stopped)}.** {reasons}"
+
+
 def next_step(run, rows, settings):
     """Return the next valid command after a completed run."""
     action = run["action"]
@@ -471,12 +693,11 @@ def next_step(run, rows, settings):
         verb = "apply" if action == "plan" else "destroy"
         if run.get("newer_head"):
             return f"Run `{plan_command(action, run)}` to review the new commit."
-        text = f"Review the pinned Python and this preview against recorded state. {PREVIEW_LIMIT[verb]}"
-        stopped, reasons = gates_closed(run, [row["folder"] for row in rows], settings)
-        if stopped:
-            text += " " + reasons
+        text = "Review the pinned Python and this preview against recorded state."
+        stopped, _ = gates_closed(run, [row["folder"] for row in rows], settings)
         if stopped and (pipeline or len(stopped) == len(rows)):
             return text
+        text += f" {PREVIEW_LIMIT[verb]}"
         if pipeline:
             text += " Request only the next step. Replan the full pipeline between steps."
             for position, row in enumerate(rows, 1):
@@ -495,6 +716,8 @@ def next_step(run, rows, settings):
     if action in GRACE and pipeline:
         step = run["step_index"]
         text = f"Checkpoint {step}/{run['step_count']} complete."
+        if closed := gates_closed(run, run.get("selection", [])[step:], settings)[1]:
+            return f"{text} {closed}"
         if step < run["step_count"]:
             text += (
                 f" Wait until the next second. Run `{plan_command(action, run)}` and review all folders "
@@ -570,12 +793,12 @@ def omitted(rows, room):
     return [text, block(kept, f"Show {len(kept)} deletions and replacements")] if kept else [text]
 
 
-def summary(run, rows, settings=None, *, compact=False):
-    """Describe one finished run. A compact result always fits in one PR comment."""
+def summary(run, rows, settings=None, *, compact=False, reserve=0):
+    """Describe one finished run. A compact result and its reserved room fit in one PR comment."""
     if not compact:
         return report(run, rows, settings)
     # First measure what must stay. Then spend the rest on whole optional entries, risk first.
-    room = COMMENT_LIMIT - COMPACT_MARGIN - len(report(run, rows, settings, (0, 0, 0)))
+    room = COMMENT_LIMIT - COMPACT_MARGIN - reserve - len(report(run, rows, settings, (0, 0, 0)))
     spent = []
     for position in range(3):
         before = len(report(run, rows, settings, (*spent, *[0] * (3 - position))))
@@ -597,8 +820,18 @@ def report(run, rows, settings=None, rooms=None):
             f"**Older commit.** The pull request now points to `{run['newer_head'][:7]}`. "
             "This result does not apply to it."
         )
+    if limit := review_only(run, rows, settings):
+        parts.append(limit)
     if run.get("reason"):
-        parts.append(f"{run['reason']}.")
+        several = run.get("reasons", []) if len(run.get("reasons", [])) > 1 else []
+        parts.append("\n".join([f"{run['reason']}.", *(f"- {text}." for text in several)]))
+    if untouched(run, rows) and not unsure(run):
+        parts.append("**Nothing was changed by this run.**")
+    if action in GRACE and any(row.get("reason") == LOCKED for row in rows):
+        parts.append(
+            "The job met a locked stack but does not report at which step. "
+            "This result does not prove that nothing changed."
+        )
     # The title of one preview or clean check already says everything.
     told = status == "succeeded" and (action in PREVIEW.values() or run.get("drift_detected") is False)
     if len(rows) > 1 or (rows and not told):
@@ -649,8 +882,11 @@ def report(run, rows, settings=None, rooms=None):
                 "Completed folders keep their results above, but an incomplete review cannot "
                 "authorize a change. Every selected folder must succeed."
             )
-            if reasons := gates_closed(run, [row["folder"] for row in rows], settings)[1]:
-                parts.append(reasons)
+        if any(
+            row.get("reason") in (*COMMAND_ERRORS.values(), "Pulumi job failed", "Engine job failed")
+            for row in rows
+        ):
+            parts.append(CATEGORY_ONLY)
         advice = guidance(run, rows, settings)
     else:
         advice = next_step(run, rows, settings) if not run.get("skipped") else ""
@@ -660,46 +896,169 @@ def report(run, rows, settings=None, rooms=None):
     return "\n\n".join(parts)
 
 
-def accepted(run):
+def machine(run, label):
+    """Keep the line that scripts and operators search for, without showing IDs to every reader."""
+    return (
+        "<details><summary>Run details</summary>\n\n"
+        f"openci-pulumi **{label}** · run `{run['run_id']}` at `{run['commit_hash']}`.\n\n</details>"
+    )
+
+
+def accepted(run, ready_at=None):
+    """Describe a run that is not over. A confirmed change first shows until when it waits.
+
+    Nobody may be able to edit the waiting text later. So it names a time and claims nothing after it.
+    """
     action = run["action"]
-    label = "plan --destroy" if action == "plan_destroy" else action
-    text = f"openci-pulumi **{label} accepted** · run `{run['run_id']}` at `{run['commit_hash']}`."
-    if run.get("request_source") == "pull_request":
-        names = ", ".join(f"`{name}`" for name in run["jobs"])
-        text += f" {people(run)} Previewing {names}."
-    if "confirm" in run:
+    names = ", ".join(f"`{name}`" for name in run["jobs"])
+    line = machine(run, f"{'plan --destroy' if action == 'plan_destroy' else action} accepted")
+    if "confirm" not in run:
+        commit = f"Commit `{run['commit_hash'][:7]}`. {people(run)}"
+        return f"⏳ **{DOING[action]} {names}.** {commit}\n\n{line}"
+    text = f"## ⏳ Pulumi {action} of {names}: " + ("confirmed" if ready_at else "running")
+    text += f"\n\nCommit `{run['commit_hash'][:7]}`. {people(run)}\n\n"
+    if ready_at:
+        until = datetime.fromtimestamp(ready_at, timezone.utc)
         text += (
-            f" Confirmation received for `{run['jobs'][0]}`. Waiting at least {GRACE[action]} seconds "
-            "before dispatch. An operator can stop this Step Functions run during grace."
+            f"Confirmation received. Pulumi does not start before **{until:%Y-%m-%d %H:%M:%S} UTC**, "
+            f"at least {GRACE[action]} seconds after the confirmation. "
+            "An operator can stop this Step Functions run until then. After that time Pulumi can be "
+            "running, even if this comment still says confirmed. "
         )
-    return text
+    text += (
+        "This comment changes when the run ends. If it does not, check the run in the registry or the "
+        "console. Do not confirm again."
+    )
+    return f"{text}\n\n{line}"
 
 
-def settled(run, url, rows=(), settings=None):
-    """Replace the progress text once the run is over. Never call an uncertain run finished."""
+def settled(run, url, rows=(), settings=None, posted=True):
+    """Replace the progress text once the run is over. Never call an uncertain run finished.
+
+    Nobody knows whether the result is on the PR if posted is None.
+    """
     action, status = run["action"], run["status"]
-    label = "plan --destroy" if action == "plan_destroy" else action
-    advice = ""
+    advice, result = "", "ended"
     if status == "infrastructure_error":
         advice = guidance(run, rows, settings)
-        label += " result unknown" if "Do not resubmit" in advice else " failed"
+        result = "result unknown" if "Do not resubmit" in advice else "failed"
     elif status == "failed" and not url:
-        label += " failed"
+        result = "failed"
         if action in GRACE and confirmed(run):
             partial = "Check for partial changes and reconcile state before a new preview."
             advice = guidance(run, rows, settings) if rows else partial
         elif action in PREVIEW.values():
             advice = f"This preview cannot authorize a change. To repeat it, run `{again(run, run)}`."
-    else:
-        label += " ended"
-    text = f"openci-pulumi **{label}** · run `{run['run_id']}` at `{run['commit_hash']}`."
+    name = target_name(run, rows)
+    text = f"**Pulumi {NAMES[action]}{f' of {name}' if name else ''}: {result}.**"
     if url:
         text += f" [See the result]({url})."
+    elif posted is None:
+        text += (
+            " It is not confirmed that its result was posted here. Look on this pull request, then check "
+            "the registry or the console."
+        )
     elif run.get("notification_failed"):
         text += " Its result could not be posted here. Check the registry or the console."
     else:
         text += " See the result below."
-    return f"{text}\n\n**Next:** {advice}" if advice else text
+    if advice:
+        text += f"\n\n**Next:** {advice}"
+    label = "plan --destroy" if action == "plan_destroy" else action
+    return f"{text}\n\n{machine(run, f'{label} {result}')}"
+
+
+def see_result(url):
+    return f"[See its result]({url})." if url else "See its result on this pull request."
+
+
+def unchanged(commit, url):
+    """Replace the notice that a push changed no project, after a later preview posted its result."""
+    return (
+        f"⏭️ The push of `{commit[:7]}` changed no registered project. A later preview of this pull "
+        f"request has run. {see_result(url)}"
+    )
+
+
+def answered(entry, link):
+    """Replace a skip notice once every folder has a result. Never say that a skipped pipeline ran.
+
+    The link only needs the number of a result's comment at its end.
+    """
+
+    def see(result):
+        return see_result(f"{link}{result['comment']}" if "comment" in result else None)
+
+    def source(result):
+        return result.get("comment"), result.get("run")
+
+    results = {folder["name"]: folder["result"] for folder in entry["folders"]}
+    pipeline = entry.get("pipeline")
+    what = ", ".join(f"`{name}`" for name in results)
+    if pipeline:
+        what = f"pipeline `{pipeline}` ({what})"
+    text = f"⏭️ The preview of {what} at `{entry['commit_hash'][:7]}` was skipped. "
+    result = next(iter(results.values()))
+    separate = any(source(other) != source(result) for other in results.values())
+    if separate:
+        text += "Each folder now has a result from another preview.\n\n"
+        text += "\n".join(f"- `{name}` {see(r)}" for name, r in results.items())
+    else:
+        text += (
+            "The preview of the same commit that was running then has now ended. "
+            if result.get("held")
+            else "A later preview has run. "
+        )
+        text += see(result)
+    if pipeline and (separate or not result.get("pipeline")):
+        text += (
+            "\n\nThe pipeline itself was not previewed, so these results cannot authorize its steps."
+            f"\n\n**Next:** If you still need the pipeline, comment `{plan_command(entry['action'], entry)}`."
+        )
+    return f"{text}\n\n{machine(entry, f'{entry["action"]} {entry["status"]}')}"
+
+
+def record(intent, used=False):
+    """Keep what was asked and the JSON that scripts read. It stays when the comment shows a result."""
+    machine_data = {
+        "intent_id": intent["intent_id"],
+        "confirm_token": intent["token"],
+        "expires_at": intent["expires_at"],
+        "pipeline": intent.get("pipeline"),
+        "step": intent.get("step_index"),
+    }
+    lines = [
+        f"openci-pulumi {intent['action']} `{intent['folders'][0]}` from plan "
+        f"`{intent['source_run_id']}` at `{intent['commit_hash']}`."
+    ]
+    if intent.get("reviewed"):
+        lines.append(f"The reviewed preview had {intent['reviewed']}.")
+    if used:
+        lines.append("This token was used once and cannot start anything again.")
+    return f"{' '.join(lines)}\n\n```json\n{json.dumps(machine_data)}\n```"
+
+
+def with_record(text, intent):
+    """Show progress or a result in the comment that asked for the confirmation."""
+    return f"{text}\n\n<details><summary>Confirmation record</summary>\n\n{record(intent, True)}\n\n</details>"
+
+
+def changes(selected):
+    """Show whole change groups, deletions and replacements first and always open."""
+    lines = groups(selected)
+    kept = fit(lines, DESTRUCTIVE_LIMIT)
+    parts = [block(kept[:OPEN_LINES], "")] if kept else []
+    if rest := kept[OPEN_LINES:]:
+        more = "```diff\n" + "\n".join(rest) + "\n```"
+        parts.append(
+            f"<details><summary>Show {len(rest)} more change groups</summary>\n\n{more}\n\n</details>"
+        )
+    if len(kept) < len(lines):
+        parts.append(
+            f"{len(lines) - len(kept)} of {len(lines)} change groups are too long to repeat here. "
+            "Read them in the source preview."
+        )
+    return parts
 
 
 def prompt(run, intent, selected):
@@ -707,51 +1066,40 @@ def prompt(run, intent, selected):
     action, folder = intent["action"], intent["folders"][0]
     counts, _ = planned(selected)
     risky = any(destructive(op) for op in counts)
-    changes = selected["changes"]
-    ops = ["delete", "replace"] + sorted(op for op in changes if "replace" in op and op != "replace")
-    native = ", ".join(f"{op} {changes.get(op, 0)}" for op in ops)
+    native = selected["changes"]
+    ops = ["delete", "replace"] + sorted(op for op in native if "replace" in op and op != "replace")
+    until = datetime.fromtimestamp(intent["expires_at"], timezone.utc)
+    ask = f"**Confirm this {action}** of `{folder}` in AWS account `{selected['account']}`"
+    if intent.get("pipeline"):
+        ask += (
+            f", step {intent['step_index']} of {intent['step_count']} of pipeline `{intent['pipeline']}`"
+        )
     parts = [
         f"## {'⚠️' if risky or action == 'destroy' else '📝'} Confirm Pulumi {action} of `{folder}`: "
-        f"{phrase(counts)}"
+        f"{phrase(counts)}",
+        f"{ask}.",
     ]
-    origin = (
-        f"openci-pulumi {action} `{folder}` from plan `{intent['source_run_id']}`"
-        f" at `{intent['commit_hash']}`."
-    )
-    if intent.get("pipeline"):
-        origin += (
-            f" Step {intent['step_index']} of {intent['step_count']} of pipeline `{intent['pipeline']}`."
-        )
-    parts.append(f"{origin} {people(run)}".rstrip())
     if action == "destroy":
         parts.append("**WARNING — DESTROY removes managed resources from this stack.**")
     elif risky:
         parts.append("**WARNING — Apply can delete or replace resources.**")
-    parts.append(
-        f"AWS account `{selected['account']}` · Region `{selected['region']}` · "
-        f"stack `{selected['project']}/{selected['stack']}` · backend `{selected['identity']}`"
-    )
-    lines = groups(selected)
-    if lines and sum(len(line) + 1 for line in lines) < DESTRUCTIVE_LIMIT:
-        parts.append(block(lines, f"Show {len(lines)} change groups"))
-    elif lines:
-        parts.append(
-            f"{len(lines)} change groups are too long to repeat here. Read them in the source preview."
-        )
-    parts.append(f"Native preview totals including bookkeeping · {native}.")
+    parts += changes(selected)
     if warning := unmerged(run["repo_name"], action, [selected], DESTRUCTIVE_LIMIT):
         parts.append(warning)
     if warning := unread([selected]):
         parts.append(warning)
-    parts.append(
-        f"{PREVIEW_LIMIT[action]} Confirm within ten minutes with `pulumi {action} confirm {intent['token']}`"
-    )
-    machine = {
-        "intent_id": intent["intent_id"],
-        "confirm_token": intent["token"],
-        "expires_at": intent["expires_at"],
-        "pipeline": intent.get("pipeline"),
-        "step": intent.get("step_index"),
-    }
-    parts.append(f"```json\n{json.dumps(machine)}\n```")
+    parts += [
+        PREVIEW_LIMIT[action],
+        f"To start it, post this command as a new comment before **{until:%Y-%m-%d %H:%M:%S} UTC**.",
+        f"```text\npulumi {action} confirm {intent['token']}\n```",
+        f"Commit `{intent['commit_hash'][:7]}`. {people(run)}".rstrip(),
+        "<details><summary>Target and confirmation record</summary>",
+        f"Region `{selected['region']}` · stack `{selected['project']}/{selected['stack']}` · "
+        f"backend `{selected['identity']}`",
+        "Native preview totals including bookkeeping · "
+        + ", ".join(f"{op} {native.get(op, 0)}" for op in ops)
+        + ".",
+        record(intent),
+        "</details>",
+    ]
     return "\n\n".join(parts)

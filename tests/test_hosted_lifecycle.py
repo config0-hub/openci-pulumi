@@ -197,5 +197,5 @@ def test_installed_pipeline(host, aws, monkeypatch):
             "latest"
         ].get("resources")
         assert any(method == "PUT" and prefix + "locks/" in path for method, path, _ in requests)
-    assert "canary-private" not in str([h.db.table.scan(), h.comments, h.requests])
+    assert "canary-private" not in str([h.db.table.scan(), h.comments, h.edits, h.statuses, h.requests])
     assert not unexpected, sorted(unexpected)
