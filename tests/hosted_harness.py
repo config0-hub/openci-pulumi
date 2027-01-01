@@ -29,10 +29,15 @@ REGION = "us-east-1"
 IDENTITY = "pulumistate/messages"
 
 
+def blob(name, version):
+    return dict(path=name, mode="100644", type="blob", sha=str(version) * 40)
+
+
 class Harness:
     comment_id = 0
     head = SHA
     source_sha = SHA
+    base_sha = "e" * 40
     now = 0
     approved = True
     pr_state = "open"
@@ -49,6 +54,12 @@ class Harness:
         self.permission = "write"
         self.fork = False
         self.comments = []
+        self.edits = {}
+        self.pulls = {}
+        self.files = []
+        self.diffs = {}
+        self.trees = {}
+        self.pushed = "2026-12-01T10:00:00Z"
         self.settings = json.loads(Path("infra/registration.example.json").read_text())
         self.settings.update(webhook_secret="s" * 32, enable_apply=True, external_id="external")
         self.settings["state_bucket"] = "pulumistate"
@@ -81,7 +92,7 @@ class Harness:
         self.outer = {}
         monkeypatch.setattr(boto3, "client", self.aws)
         monkeypatch.setattr(transport, "seal", self.encrypt)
-        monkeypatch.setattr(github.GitHub, "request", lambda _, *args: self.github(*args))
+        monkeypatch.setattr(github.GitHub, "request", lambda _, *args, **kw: self.answer(*args, **kw))
         monkeypatch.setattr(time, "sleep", lambda _: None)
         clock = time.time
         from openci_pulumi.hosted import registry
@@ -107,6 +118,13 @@ class Harness:
         self.keys[token] = env
         return token
 
+    def answer(self, path, body=None, method=None, limit=None):
+        if method == "PATCH":
+            # Keep the original text in comments, so a test can tell a post from an edit.
+            self.edits[int(path.removeprefix("issues/comments/"))] = body["body"]
+            return {}
+        return self.github(path, body)
+
     def github(self, path, body=None):
         if path.startswith("collaborators/"):
             return {"permission": self.permission}
@@ -115,9 +133,15 @@ class Harness:
             return {
                 "state": self.pr_state,
                 "head": {"sha": self.head, "repo": {"full_name": "fork/repo"} if self.fork else repo},
-                "base": {"ref": "main", "repo": repo},
+                "base": {"ref": "main", "sha": self.base_sha, "repo": repo},
                 "user": {"login": "author"},
+                "updated_at": self.pushed,
+                "changed_files": len(self.files),
             }
+        if path.startswith(("compare/", "git/")):
+            return self.objects(path)
+        if path.removeprefix("pulls/").isdigit():
+            return self.pulls[int(path.removeprefix("pulls/"))]
         if path.startswith("pulls/7/reviews"):
             return [
                 {
@@ -128,7 +152,9 @@ class Harness:
             ]
         if path == "issues/7/comments":
             self.comments.append(body["body"])
-            return {}
+            number = len(self.comments)
+            url = f"https://github.com/{self.settings['repo']}/pull/7#issuecomment-{number}"
+            return {"id": number, "html_url": url}
         assert path.startswith("contents/") and path.endswith("?ref=" + self.source_sha)
         name = path.split("?")[0].removeprefix("contents/")
         blob = (
@@ -141,6 +167,27 @@ class Harness:
             "size": len(blob),
             "encoding": "base64",
             "content": base64.b64encode(blob).decode(),
+        }
+
+    def objects(self, path):
+        """Answers that depend only on the commits or trees in the path, never on the live head."""
+        if path.startswith("git/trees/"):
+            sha = path.removeprefix("git/trees/").removesuffix("?recursive=1")
+            return {"sha": sha, "truncated": False, "tree": self.trees[sha]}
+        sha = path.removeprefix("git/commits/").split("...")[-1].removesuffix("?per_page=1")
+        files = self.diffs.get(sha, self.files)
+        same = [dict(path="docs", mode="040000", type="tree", sha="0" * 40), blob("docs/same.md", 0)]
+        before = [f.get("previous_filename", f["filename"]) for f in files if f["status"] != "added"]
+        after = [f["filename"] for f in files if f["status"] != "removed"]
+        base_tree, head_tree = (github.digest([side, sha])[:40] for side in ("base", "head"))
+        self.trees[base_tree] = same + [blob(name, 1) for name in before]
+        self.trees[head_tree] = same + [blob(name, 2) for name in after]
+        if path.startswith("git/commits/"):
+            return {"sha": sha, "tree": {"sha": head_tree}}
+        assert path.startswith(f"compare/{self.base_sha}...")
+        return {
+            "merge_base_commit": {"sha": "d" * 40, "commit": {"tree": {"sha": base_tree}}},
+            "files": files[:300],
         }
 
     def aws(self, service, **kwargs):
@@ -278,9 +325,9 @@ class Harness:
             "requestContext": {"authorizer": {"iam": {"userArn": ROLE}}},
         }
 
-    def hook(self, text):
+    def hook(self, text, login="ci-service"):
         self.comment_id += 1
-        actor = {"login": "ci-service"}
+        actor = {"login": login}
         raw = json.dumps(
             {
                 "action": "created",
@@ -295,13 +342,37 @@ class Harness:
                 },
             }
         ).encode()
+        return self.signed(raw, "issue_comment")
+
+    @staticmethod
+    def signed(raw, name):
         signature = hmac.digest(b"s" * 32, raw, "sha256").hex()
         return {
             "routeKey": "POST /webhook",
-            "headers": {"X-Hub-Signature-256": "sha256=" + signature, "X-GitHub-Event": "issue_comment"},
+            "headers": {"X-Hub-Signature-256": "sha256=" + signature, "X-GitHub-Event": name},
             "isBase64Encoded": True,
             "body": base64.b64encode(raw).decode(),
         }
+
+    def push(self, action="synchronize", sender="ci-service", fork=False, base="main", **extra):
+        """A signed pull request event for the present head."""
+        if action == "synchronize":
+            extra = {"before": "0" * 40, "after": self.head, **extra}
+        repo = {"full_name": self.settings["repo"]}
+        data = {
+            "action": action,
+            "number": 7,
+            "repository": repo,
+            "sender": {"login": sender},
+            "pull_request": {
+                "number": 7,
+                "head": {"sha": self.head, "repo": {"full_name": "fork/repo"} if fork else repo},
+                "base": {"ref": base, "repo": repo},
+                "updated_at": self.pushed,
+            },
+            **extra,
+        }
+        return self.signed(json.dumps(data).encode(), "pull_request")
 
     def accept(self, event):
         response = ingress.handler(event, None)

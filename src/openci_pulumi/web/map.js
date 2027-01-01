@@ -44,7 +44,7 @@ function leaf(r){
       <div class="run">
         <div class="identity"><span class="leaf-name">${rowIcon(r)}${runLink(r,esc(r.target))}</span>${status(r.execution)}</div>
         <div class="meta">
-          <strong>${r.verb}</strong>${r.stack?`<span>Stack ${esc(r.stack)}</span>`:''}<span>${sourceLink(r)}</span>
+          <strong>${r.verb}</strong>${automatic(r)}${r.stack?`<span>Stack ${esc(r.stack)}</span>`:''}<span>${sourceLink(r)}</span>
           <span class="mono" title="${r.sha}">${ico('git-commit-horizontal',14)}${r.sha.slice(0,7)}</span>
           <time title="${runDate(r)}">${ago(r.time)}</time>
         </div>

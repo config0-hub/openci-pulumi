@@ -16,6 +16,8 @@ from ..results import Failure, require
 from .github import ClosedPullRequest, GitHub, command, folders
 from .registry import Conflict, Registry, registration, run_id_for
 
+PULL_EVENTS = ("opened", "synchronize")
+
 HELP = (
     "openci-pulumi ignored this command. Start in column one and use one line with no trailing newline. "
     "Use `pulumi plan FOLDER`, `pulumi plan --destroy FOLDER`, `pulumi drift FOLDER` or "
@@ -76,6 +78,8 @@ def webhook(event, settings, raw):
     expected = "sha256=" + hmac.digest(settings["webhook_secret"].encode(), raw, "sha256").hex()
     if not hmac.compare_digest(expected, headers.get("x-hub-signature-256", "")):
         raise PermissionError
+    if headers.get("x-github-event") == "pull_request":
+        return pull_event(settings, raw)
     if headers.get("x-github-event") != "issue_comment":
         return None, response(200, ignored=True)
     data = json.loads(raw)
@@ -122,6 +126,70 @@ def webhook(event, settings, raw):
         actor=actor,
         notification_target={"type": "github_pr", "pr_number": pr},
     )
+
+
+def ignore(reason):
+    return None, response(200, ignored=True, reason=reason)
+
+
+def timestamp(value):
+    moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    require(moment.tzinfo, "Invalid time")
+    return moment.timestamp()
+
+
+def pull_event(settings, raw):
+    """Turn a signed push or a new PR into one read-only preview request.
+
+    The signature covers the body only, so nothing here depends on other delivery headers.
+    """
+    if settings.get("auto_plan") is not True:
+        return ignore("auto_plan_disabled")
+    data = json.loads(raw)
+    if data["action"] not in PULL_EVENTS:
+        return ignore("unsupported_event")
+    pr, pull, actor = data["number"], data["pull_request"], data["sender"]["login"]
+    if data["repository"]["full_name"] != settings["repo"]:
+        raise PermissionError
+    # A deleted fork has no repository.
+    if (pull["head"]["repo"] or {}).get("full_name") != settings["repo"]:
+        return ignore("fork")
+    if pull["base"]["ref"] != settings["base"]:
+        return ignore("other_base_branch")
+    if actor not in settings["operators"]:
+        raise PermissionError
+    sha, changed = pull["head"]["sha"], pull["updated_at"]
+    require(
+        type(pr) is int and pr > 0 and pull["number"] == pr and re.fullmatch("[0-9a-f]{40}", sha),
+        "Invalid pull request event",
+    )
+    # Two pushes can share one second, so the signed step between commits names the push.
+    before = "opened"
+    if data["action"] == "synchronize":
+        before = data["before"]
+        require(
+            re.fullmatch("[0-9a-f]{40}", before) and data["after"] == sha, "Invalid pull request event"
+        )
+    sent = timestamp(changed)
+    try:
+        live = GitHub(settings).pull(pr, actor)
+    except ClosedPullRequest:
+        return ignore("pull_request_not_open")
+    # Without proof of a later change GitHub may only be slow to show this push.
+    # Prepare checks the head again and fails visibly if it is still different.
+    if live["head"]["sha"] != sha and timestamp(live["updated_at"]) > sent:
+        return ignore("pull_request_head_changed")
+    # A return to an earlier commit differs from a repeated delivery in its time or its start.
+    return f"pull_request:{pr}:{before}:{sha}:{changed}", {
+        "action": "plan",
+        "request_source": "pull_request",
+        "event": data["action"],
+        "commit_hash": sha,
+        "pushed_at": int(sent),
+        "before": before,
+        "actor": actor,
+        "notification_target": {"type": "github_pr", "pr_number": pr},
+    }
 
 
 def response(code, **body):

@@ -1,37 +1,15 @@
 """Resolve one checkpoint against a complete, fresh PR plan generation."""
 
-import json
 import secrets
 import time
 
 from ..results import require
+from . import advisory, comments
+from .comments import GRACE, PREVIEW, plan_command, request_command
 from .github import digest
 from .registry import folder_key
 
-PREVIEW = {"apply": "plan", "destroy": "plan_destroy"}
-GRACE = {"apply": 15, "destroy": 60}
-PREVIEW_LIMIT = {
-    "apply": "Apply runs Python again with no saved plan. Changes can differ.",
-    "destroy": "Destroy checks state and runs with no saved plan. Retained resources can remain.",
-}
 USED_TOKEN = "Token already used. Do not resubmit. Check the previous run"
-
-
-def read_command(verb, selection):
-    pipeline = selection.get("pipeline")
-    target = f"pipeline {pipeline}" if pipeline else ",".join(selection["folders"])
-    return f"pulumi {verb} {target}"
-
-
-def plan_command(action, selection):
-    verb = "plan --destroy" if action in ("destroy", "plan_destroy") else "plan"
-    return read_command(verb, selection)
-
-
-def request_command(action, selection):
-    if selection.get("pipeline"):
-        return f"pulumi {action} pipeline {selection['pipeline']} step {selection['step_index']}"
-    return f"pulumi {action} {selection['folders'][0]}"
 
 
 def binding(run):
@@ -97,7 +75,17 @@ def retained(item):
     return type(ttl) is int and ttl > time.time()
 
 
-def predecessors(db, run, source, configs, targets, index):
+def refusal(settings, configs, action, names):
+    """Return why a folder gate refuses this change, or nothing if every gate is open."""
+    for name in names:
+        if settings["targets"][name].get(action) is not True:
+            return f"`{name}` blocks {action}. Ask the operator to check the registered target gate"
+        if configs[name][action] is not True:
+            return f"`{name}` blocks {action}. Review `{action}.allow` in `.openci_pulumi/config.yaml`"
+    return None
+
+
+def predecessors(db, run, source, configs, targets, index, settings):
     """Rebuild credit from each target's latest mutation and its terminal confirmation."""
     prefix = []
     for position, name in enumerate(run["selection"][:index], 1):
@@ -105,6 +93,8 @@ def predecessors(db, run, source, configs, targets, index):
         previous_id = target.get("mutation_run_id")
         previous = db.get("run#" + previous_id) if previous_id else None
         expected = {**run["checkpoint"], "step_index": position}
+        # A step needs the gates of every folder that remains. Never suggest one they refuse.
+        refused = refusal(settings, configs, run["action"], run["selection"][position - 1 :])
         require(
             retained(previous)
             and previous["status"] == "succeeded"
@@ -114,7 +104,9 @@ def predecessors(db, run, source, configs, targets, index):
             and previous["checkpoint"] == expected
             and previous["jobs"] == [name]
             and previous["predecessors"] == prefix,
-            f"Step {position} needs a successful confirmation. Check prior runs and review the "
+            f"Step {position} needs a successful confirmation, but {refused}"
+            if refused
+            else f"Step {position} needs a successful confirmation. Check prior runs and review the "
             f"preview before requesting `{request_command(run['action'], expected)}`",
         )
         require(previous["updated_at"] < source["created_at"], "Replan after current checkpoints")
@@ -168,20 +160,14 @@ def checked_plan(db, git, run, configs, targets):
             and source["checkpoint"]["pipeline_sha256"] == checkpoint["pipeline_sha256"],
             "Partial plan",
         )
-        run["predecessors"] = predecessors(db, run, source, configs, targets, index)
+        run["predecessors"] = predecessors(db, run, source, configs, targets, index, settings)
     pins = {}
     for name in names:
         target = targets[name]
         cfg = configs[name]
         if name in names[index:]:
-            require(
-                settings["targets"][name].get(action) is True,
-                f"`{name}` blocks {action}. Ask the operator to check the registered target gate",
-            )
-            require(
-                cfg[action] is True,
-                f"`{name}` blocks {action}. Review `{action}.allow` in `.openci_pulumi/config.yaml`",
-            )
+            refused = refusal(settings, configs, action, [name])
+            require(refused is None, refused)
         row = db.get(source["pk"], folder_key(name))
         require(
             retained(row)
@@ -207,23 +193,8 @@ def checked_plan(db, git, run, configs, targets):
     return checked, selected
 
 
-def intent_review(action, row):
-    target = (
-        f"AWS account `{row['account']}` · Region `{row['region']}` · "
-        f"stack `{row['project']}/{row['stack']}` · backend `{row['identity']}`"
-    )
-    changes = row["changes"]
-    ops = ["delete", "replace"] + sorted(op for op in changes if "replace" in op and op != "replace")
-    counts = ", ".join(f"{op} {changes.get(op, 0)}" for op in ops)
-    warning = ""
-    if action == "destroy":
-        warning = "**WARNING — DESTROY removes managed resources from this stack.**\n\n"
-    elif any(changes.get(op) for op in ops):
-        warning = "**WARNING — Apply can delete or replace resources.**\n\n"
-    return f"{warning}{target}\n\nNative preview totals including bookkeeping · {counts}."
-
-
 def issue(db, git, run, checked, target, selected):
+    found = advisory.findings(db, git, run["notification_target"]["pr_number"], target)
     token = secrets.token_hex(4)
     intent = dict(
         pk="intent#" + token,
@@ -241,20 +212,9 @@ def issue(db, git, run, checked, target, selected):
     db.put(target)
     run.update(intent_id=intent["intent_id"], source_run_id=checked["source_run_id"])
     db.put(run)
-    block = {
-        "intent_id": intent["intent_id"],
-        "confirm_token": token,
-        "expires_at": intent["expires_at"],
-        "pipeline": intent.get("pipeline"),
-        "step": intent.get("step_index"),
-    }
-    git.comment(
-        intent["pr_number"],
-        f"openci-pulumi {intent['action']} `{checked['folders'][0]}` from plan `{checked['source_run_id']}`"
-        f" at `{intent['commit_hash']}`.\n\n{intent_review(intent['action'], selected)}\n\n"
-        f"{PREVIEW_LIMIT[intent['action']]} Confirm within ten minutes with "
-        f"`pulumi {intent['action']} confirm {token}`\n\n```json\n{json.dumps(block)}\n```",
-    )
+    # Check the other PR again here. It can merge after the preview.
+    review = {k: v for k, v in selected.items() if k not in advisory.FIELDS} | found
+    git.comment(intent["pr_number"], comments.prompt(run, intent, review))
 
 
 def authorize(db, run, intent, checked, target, consume):

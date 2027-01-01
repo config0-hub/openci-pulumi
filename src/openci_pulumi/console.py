@@ -13,6 +13,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .hosted import evidence
+from .hosted.comments import PR_STATES, REMOVED_LIMIT, confirmed
 from .hosted.engine import FINALIZER_ERRORS
 from .hosted.gates import USED_TOKEN
 from .hosted.github import folders, path
@@ -20,13 +21,18 @@ from .hosted.registry import STATUS_RANK, folder_key
 from .results import Failure
 
 ENGINE_FAILURES = FINALIZER_ERRORS | {"Engine job failed"}
-REVIEW_FAILURES = evidence.ERRORS | ENGINE_FAILURES | {
-    "Bootstrap failed",
-    "Submission rejected",
-    "Engine refused package resources before dispatch",
-    *(f"Uncertain mutation result ({label})" for label in ENGINE_FAILURES),
-}
+REVIEW_FAILURES = (
+    evidence.ERRORS
+    | ENGINE_FAILURES
+    | {
+        "Bootstrap failed",
+        "Submission rejected",
+        "Engine refused package resources before dispatch",
+        *(f"Uncertain mutation result ({label})" for label in ENGINE_FAILURES),
+    }
+)
 
+LOGIN = r"[A-Za-z0-9_-]+(\[bot\])?"
 WEB = files("openci_pulumi") / "web"
 ASSETS = {
     "text/css": ("style.css", "map.css"),
@@ -64,6 +70,38 @@ def read(table, pk, sk, now):
 
 def matched(value, pattern):
     return value if isinstance(value, str) and re.fullmatch(pattern, value) else None
+
+
+def moment(value):
+    return type(value) is int and 0 <= value <= 253402300799
+
+
+def unmerged_view(found):
+    """Copy the earlier pull requests only if every field has the expected shape."""
+    if (
+        not isinstance(found, dict)
+        or type(found.get("pr_number")) is not int
+        or found["pr_number"] < 1
+        or found.get("state") not in PR_STATES
+        or type(found.get("complete")) is not bool
+        or not all(moment(found.get(key)) for key in ("applied_at", "checked_at"))
+    ):
+        return None
+    view = {key: found[key] for key in ("pr_number", "state", "complete", "applied_at", "checked_at")}
+    if author := matched(found.get("author"), LOGIN):
+        view["author"] = author
+    # Older rows name one pull request only.
+    if isinstance(older := found.get("earlier"), list):
+        if earlier := [entry for item in older if (entry := unmerged_view(item))]:
+            view["earlier"] = earlier
+    return view
+
+
+def removed_view(names):
+    """Check every stored name. The limit of a request does not apply to what a PR removes."""
+    if not isinstance(names, list) or len({path(name) for name in names}) != len(names):
+        raise Failure("Invalid removed folders")
+    return {"removed_folders": names[:REMOVED_LIMIT], "removed_count": len(names)}
 
 
 def folder_view(run, name, row):
@@ -113,6 +151,10 @@ def folder_view(run, name, row):
         changed = checked["outcome"] == "drift_detected"
         if row.get("drift_detected") is changed:
             result["drift"] = changed
+    if checked["outcome"] == "previewed" and (found := unmerged_view(row.get("unmerged_apply"))):
+        result["unmerged_apply"] = found
+    if checked["outcome"] == "previewed" and row.get("apply_history_unknown") is True:
+        result["apply_history_unknown"] = True
     return result
 
 
@@ -120,9 +162,7 @@ def run_view(table, run, now):
     action = run["action"]
     source = run["notification_target"]
     sha = matched(run["commit_hash"], r"[0-9a-fA-F]{40}")
-    if not sha or not all(
-        type(run[k]) is int and 0 <= run[k] <= 253402300799 for k in ("created_at", "updated_at")
-    ):
+    if not sha or not all(moment(run[k]) for k in ("created_at", "updated_at")):
         raise Failure("Invalid run metadata")
     repo = matched(run["repo_name"], r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+")
     if not repo or repo.split("/")[1] in (".", ".."):
@@ -155,6 +195,8 @@ def run_view(table, run, now):
         # Prepare locks the whole selection before narrowing jobs to one checkpoint.
         if len(run.get("selection", [])) > 1:
             result["selection"] = folders(run["selection"])
+        if run.get("busy_folder"):
+            result["busy_folder"] = path(run["busy_folder"])
     elif run.get("reason") == USED_TOKEN:
         result["reason"] = USED_TOKEN
     elif (
@@ -177,7 +219,19 @@ def run_view(table, run, now):
         pr = source.get("pr_number")
         if type(pr) is int and pr > 0:
             result["pr"] = pr
-        result["actor"] = matched(run.get("actor"), r"[A-Za-z0-9_-]+(\[bot\])?")
+        result["actor"] = matched(run.get("actor"), LOGIN)
+        if requester := matched(run.get("requested_by"), LOGIN):
+            result["requested_by"] = requester
+        if "confirm" in run:
+            result["confirmed"] = confirmed(run)
+        if newer := matched(run.get("newer_head"), r"[0-9a-f]{40}"):
+            result["newer_head"] = newer
+        if run.get("request_source") == "pull_request" and run.get("event") in ("opened", "synchronize"):
+            result["automatic"] = run["event"]
+            if run.get("removed_folders"):
+                result.update(removed_view(run["removed_folders"]))
+            if run.get("skipped") is True and not names:
+                result["skipped"] = True
     if run.get("notification_failed") is True:
         result["notification_failed"] = True
     if run.get("review_published") is True:

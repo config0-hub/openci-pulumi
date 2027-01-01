@@ -10,7 +10,7 @@ import time
 import boto3
 from botocore.exceptions import ClientError
 
-from ..results import require
+from ..results import Failure, require
 from .github import digest, path
 
 STATUS_RANK = {
@@ -108,7 +108,10 @@ class Registry:
         row.update(write["Item"])
 
     def commit_mutation(self, target, folder):
-        """Commit both revisions together. Return False for a transient write failure."""
+        """Commit both revisions together. Return False for a transient write failure.
+
+        The folder row can hold a success or a definite failure.
+        """
         try:
             self._put_pair(self._write(target), self._write(folder))
             return True
@@ -124,7 +127,7 @@ class Registry:
             current = self.get(folder["pk"], folder["sk"])
             if not current or current.get("execution_id") != folder["execution_id"]:
                 raise
-            if current["status"] == "succeeded" and current["state_digest"] == folder["state_digest"]:
+            if all(current.get(key) == folder.get(key) for key in ("status", "state_digest")):
                 return True
             # A throttle on one item must never mask a failed condition on the other.
             codes = {reason.get("Code") for reason in exc.response.get("CancellationReasons", [])}
@@ -136,11 +139,12 @@ class Registry:
 
     def claim_reply(self, pk, sk):
         """Reserve one POST even if GitHub receives it but the response is lost."""
+        row = {"pk": pk, "sk": sk, "reply_claimed": True}
         try:
-            self.put({"pk": pk, "sk": sk, "reply_claimed": True})
-            return True
+            self.put(row)
+            return row
         except Conflict:
-            return False
+            return None
 
     def accept(self, settings, source, key, request):
         trigger = settings["trigger_id"]
@@ -209,7 +213,16 @@ class Registry:
         target = self.get(pk) or {"pk": pk, "sk": "meta"}
         require("owner" not in target, "Target busy")
         target.update(owner=run["run_id"])
-        self.put(target, lock_run=run)
+        try:
+            self.put(target, lock_run=run)
+        except ClientError as exc:
+            # Only the target's own condition proves a lost race. A failed fence or a throttle does not.
+            reasons = [reason.get("Code") for reason in exc.response.get("CancellationReasons", [])]
+            if reasons in (["None", "ConditionalCheckFailed"], ["None", "TransactionConflict"]):
+                owner = (self.get(pk) or {}).get("owner")
+                if owner != run["run_id"] and (owner or reasons[1] == "ConditionalCheckFailed"):
+                    raise Failure("Target busy") from None
+            raise
         return target
 
     def owned(self, run, identity):
@@ -231,7 +244,8 @@ def registration():
         and isinstance(settings.get("reviewers", []), list)
         and settings["github_token"]
         and len(settings["webhook_secret"]) >= 32
-        and isinstance(settings["operators"], list),
+        and isinstance(settings["operators"], list)
+        and type(settings.get("auto_plan", False)) is bool,
         "Invalid registration",
     )
     # The repository may narrow permissions, never choose a backend or a role.

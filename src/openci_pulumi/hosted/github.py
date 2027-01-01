@@ -12,6 +12,18 @@ import yaml
 from ..results import Failure, require
 
 COMMENT_LIMIT = 60000
+FILE_LIMIT = 3000
+COMPARE_LIMIT = 300  # GitHub names no more files in a comparison of two commits.
+# A read that GitHub refuses, cuts off or answers in another form.
+UNREADABLE = (Failure, ValueError, KeyError, TypeError, HTTPException, OSError)
+DIFF_MOVED = (
+    "The pull request changed while GitHub listed its files. Comment `pulumi plan` with the "
+    "folders to preview"
+)
+DIFF_UNREADABLE = (
+    "GitHub did not return a complete list of changed files. Comment `pulumi plan` with the "
+    "folders to preview"
+)
 
 
 class ClosedPullRequest(Failure):
@@ -20,6 +32,11 @@ class ClosedPullRequest(Failure):
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def object_id(value):
+    require(isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value), "Invalid commit")
+    return value
 
 
 def path(value):
@@ -130,11 +147,12 @@ class GitHub:
         self.repo = settings["repo"]
         require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo), "Invalid registration")
 
-    def request(self, suffix, body=None):
+    def request(self, suffix, body=None, method=None, limit=2**20):
+        method = method or ("GET" if body is None else "POST")
         conn = HTTPSConnection("api.github.com", timeout=8)
         try:
             conn.request(
-                "GET" if body is None else "POST",
+                method,
                 f"/repos/{self.repo}/{suffix}",
                 None if body is None else json.dumps(body).encode(),
                 {
@@ -144,27 +162,36 @@ class GitHub:
                 },
             )
             response = conn.getresponse()
-            require(response.status == (200 if body is None else 201), "GitHub request failed")
-            return json.loads(response.read(2**20))
+            require(response.status == (201 if method == "POST" else 200), "GitHub request failed")
+            return json.loads(response.read(limit))
         finally:
             conn.close()
 
-    def head(self, pr, actor, approval=False, expected_sha=None):
+    def registered(self, pull):
+        """Tell whether a PR goes from the registered repository to its registered base branch."""
+        return (
+            pull["head"]["repo"]["full_name"] == self.repo
+            and pull["base"]["repo"]["full_name"] == self.repo
+            and pull["base"]["ref"] == self.settings["base"]
+        )
+
+    def pull(self, pr, actor):
+        """Return a live PR only if it and the operator are trusted."""
         require(actor in self.settings["operators"], "Unauthorized operator")
         permission = self.request(f"collaborators/{quote(actor, safe='')}/permission")
         require(permission["permission"] in ("admin", "write", "maintain"), "Write access required")
         pull = self.request(f"pulls/{pr}")
-        require(
-            pull["head"]["repo"]["full_name"] == self.repo
-            and pull["base"]["repo"]["full_name"] == self.repo
-            and pull["base"]["ref"] == self.settings["base"],
-            "Untrusted PR",
-        )
+        require(self.registered(pull), "Untrusted PR")
         sha = pull["head"]["sha"]
         require(re.fullmatch("[0-9a-f]{40}", sha), "Invalid commit")
         if pull["state"] == "closed" or pull.get("merged") is True:
             raise ClosedPullRequest("Closed PR")
         require(pull["state"] == "open", "Untrusted PR")
+        return pull
+
+    def head(self, pr, actor, approval=False, expected_sha=None):
+        pull = self.pull(pr, actor)
+        sha = pull["head"]["sha"]
         require(expected_sha is None or sha == expected_sha, "Head moved")
         if approval and self.settings.get("require_approval", True) is not False:
             latest = {}
@@ -192,7 +219,81 @@ class GitHub:
 
     def comment(self, pr, text):
         require(len(text) < COMMENT_LIMIT, "Review too large")
-        self.request(f"issues/{pr}/comments", {"body": text})
+        return self.request(f"issues/{pr}/comments", {"body": text})
+
+    def edit(self, comment_id, text):
+        """Only for comments of this controller, by the ID that GitHub returned for them."""
+        self.request(f"issues/comments/{comment_id}", {"body": text}, "PATCH")
+
+    def diff_range(self, pr, sha):
+        """Return the base commit and file count of an open, registered PR at this head, or fail.
+
+        Every answer is checked. The base branch can change and change back between two reads.
+        """
+        try:
+            pull = self.request(f"pulls/{pr}")
+            head, registered = pull["head"]["sha"], self.registered(pull)
+            is_open = pull["state"] == "open" and pull.get("merged") is not True
+            found = pull["base"]["sha"], pull["changed_files"]
+        except UNREADABLE:
+            raise Failure(DIFF_UNREADABLE) from None
+        require(head == sha, "Head moved")
+        require(registered, DIFF_MOVED)
+        if not is_open:
+            raise ClosedPullRequest("Closed PR")
+        return found
+
+    def tree(self, sha):
+        """Map every file of one immutable tree to its mode, type and hash."""
+        data = self.request(f"git/trees/{object_id(sha)}?recursive=1", limit=2**24)
+        require(data["sha"] == sha and data["truncated"] is False, "Incomplete tree")
+        return {
+            entry["path"]: (entry["mode"], entry["type"], entry["sha"])
+            for entry in data["tree"]
+            if entry["type"] != "tree"
+        }
+
+    def pinned_diff(self, base, sha, total):
+        """Return (present, removed) paths between the merge base and the head, or fail.
+
+        Both commits are fixed. The file list of a PR follows its live head instead, so a push and a
+        push back while it is read can hide a file without a trace.
+        """
+        # Files come with their patch, so this answer can be much larger than others.
+        found = self.request(f"compare/{object_id(base)}...{object_id(sha)}?per_page=1", limit=2**24)
+        if total < COMPARE_LIMIT:
+            present, removed, names = set(), set(), set()
+            for entry in found["files"]:
+                names.add(entry["filename"])
+                (removed if entry["status"] == "removed" else present).add(entry["filename"])
+                if entry["status"] == "renamed":
+                    removed.add(entry["previous_filename"])
+            require(len(found["files"]) == len(names) == total, "Incomplete comparison")
+            return present, removed - present
+        # A comparison names no more files than that. Compare the two complete trees.
+        before = self.tree(found["merge_base_commit"]["commit"]["tree"]["sha"])
+        after = self.tree(self.request(f"git/commits/{sha}")["tree"]["sha"])
+        present = {name for name, entry in after.items() if before.get(name) != entry}
+        removed = before.keys() - after.keys()
+        # GitHub counts a rename once. Here it is two paths.
+        require(total <= len(present) + len(removed) <= 2 * total, "Another comparison")
+        return present, removed
+
+    def changed_files(self, pr, sha):
+        """Return (present, removed) paths of the whole PR diff at this head, or fail. Never return a part of it."""
+        before = base, total = self.diff_range(pr, sha)
+        require(
+            type(total) is int and 0 <= total <= FILE_LIMIT,
+            f"More than {FILE_LIMIT} files changed. Comment `pulumi plan` with the folders to preview",
+        )
+        try:
+            found = self.pinned_diff(base, sha, total)
+        except UNREADABLE:
+            found = None
+        # The base can move under the same head and the same count.
+        require(self.diff_range(pr, sha) == before, DIFF_MOVED)
+        require(found is not None, DIFF_UNREADABLE)
+        return found
 
     def file(self, sha, name):
         blob = self.request(f"contents/{name}?ref={sha}")
@@ -208,7 +309,7 @@ class GitHub:
         filename = f".openci_pulumi/pipelines/{path(name)}.yaml"
         try:
             source = self.file(sha, filename)
-        except (Failure, ValueError, KeyError, TypeError, HTTPException, OSError):
+        except UNREADABLE:
             raise Failure(f"Cannot read pipeline `{filename}` at this commit") from None
         data = load_yaml(filename, source)
         try:

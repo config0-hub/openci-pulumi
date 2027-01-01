@@ -5,7 +5,9 @@ The [hosted GitOps setup](docs/HOSTED.md#prepare-the-demo) requires an existing
 aws-execution-engine. After setup, post `pulumi plan pipeline demo` as a GitHub
 PR comment to preview the [demo pipeline](.openci_pulumi/pipelines/demo.yaml).
 Its queue and parameter have separate S3 state. Each mutation needs a reviewed
-PR preview and a single-use confirmation. IAM `POST /runs` supports reads only.
+PR preview and a single-use confirmation. Results
+[lead with the outcome](docs/HOSTED.md#read-a-pr-result) and put deletions first.
+[Previews on every push](docs/HOSTED.md#automatic-previews) are optional and off by default. IAM `POST /runs` supports reads only.
 Pulumi runs native updates. No Pulumi Cloud account or saved plan is required.
 
 See [controller installation and removal](docs/INSTALL.md) for prerequisites,
@@ -54,9 +56,14 @@ read capacity. Newly accepted runs can take time to appear in the index.
 
 For a quick check, search for a known run ID, compare Map and List, then open
 the target and compare the commit, native counts and PR link with GitHub.
+A run opens with its risk and changes. In a preview, search the change groups by
+operation, public type or folder, or show only deletes and replacements. **Needs
+attention** keeps a drift finding until a newer check of that same folder settles it.
 Drift shows the latest check for each repository folder. Select an older tile
 to compare evidence or open Target history. Missing or failed checks cannot
-prove clean drift. Only GitHub handles approvals and confirmations.
+prove clean drift. A run that removes projects shows how many and names up to 20.
+A rejected confirmation shows who attempted it. Only GitHub handles approvals and
+confirmations.
 
 Standalone runs and downloaded Config0 results have no local run journal.
 The [offline design preview](docs/console-preview/README.md) uses simulated

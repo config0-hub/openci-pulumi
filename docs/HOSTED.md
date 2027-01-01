@@ -190,7 +190,8 @@ python3 -m zipfile -e dist/source.zip build/setup
 6. Make the example files and [pipeline](../.openci_pulumi/pipelines/demo.yaml)
    available on the trusted head. Configure a GitHub webhook on the repository
    using output `WebhookUrl`, the registered HMAC secret, JSON, TLS verification
-   and issue comment events. Grant authorized API callers `execute-api:Invoke`
+   and **Issue comments** events. Add **Pull requests** events only for
+   [automatic previews](#automatic-previews), which start off. Grant authorized API callers `execute-api:Invoke`
    on `InvokeRunsArn`. Start with reads, inspect the actual sessions and results,
    then explicitly enable the desired mutation gates. Drain active runs and
    discard pending reviews before changing the deployment, targets or permissions.
@@ -286,6 +287,80 @@ while the preview is still current. If a token was already used or the
 previous run's outcome is uncertain, [check that run](#if-a-run-stalls-or-the-target-stays-busy)
 before proceeding. A push does not cancel a dispatched job.
 
+### Automatic previews
+
+With this setting on, opening a pull request or pushing to it previews the registered
+projects it changes. No comment is needed. The result has the same format as
+`pulumi plan <folders>`, and it names who opened the PR or pushed.
+
+**Previews run the pushed Python with the preview role.** Every push by a registered
+operator then runs code without another step. Keep the setting off unless you
+accept that. It is off for new installations and for every installation that
+upgrades, because a missing setting means off.
+
+To turn it on, first upgrade the controller. Then add `"auto_plan": true` at the
+top level of the registration secret, next to `enable_apply`, and edit the GitHub
+webhook to also send **Pull requests** events. Keep **Issue comments** selected.
+No IAM, role or token change is needed. The registered PR and contents reads and
+issue comment writes cover it. Only the JSON value `true` turns it on, and any value
+that is not a boolean makes the registration invalid.
+
+To turn it off, set `"auto_plan": false` or remove it. The change applies to the next
+event and to accepted runs that have not started. Runs already dispatched finish.
+Comment commands work either way.
+
+| Event | What happens |
+| --- | --- |
+| A project's `Pulumi.yaml`, `__main__.py` or `.openci_pulumi/config.yaml` changes | That folder is previewed. Several folders share one run and one result |
+| No registered project changes | Later pushes usually update one skip notice. A push that removes another project posts a new notice because GitHub sends no notification for an edit. Check the commit if pushes overlap |
+| A project file is removed or moved away | The heading counts the removed projects. The result names them and does not preview any. Nothing is destroyed. The notice speaks of its own commit, and a removal does not require a destroy |
+| More than 20 registered projects change or are removed | The run fails, and the heading says **not started**. The text below it counts the projects and names up to 20 removed ones |
+| Over 3,000 files change, GitHub does not return the complete list, or the PR or its base branch changes while it is read | The run fails with a request to comment. It never previews part of the list |
+| A target is held by another run | The whole run is skipped, not queued. The reply names the folder and the command to repeat. Earlier previews of the other folders stay valid |
+| GitHub sends the same event again | No second run or result |
+| A push returns to an earlier commit | A new preview, even within the same second. The signed commits before and after the push tell them apart |
+| A newer push arrives | The older result says that it does not cover the new commit. If that older preview still runs, the new one is skipped as busy. Comment the command when it ends |
+
+The files are those of the whole PR, not only the latest push. The controller compares
+the head commit with its merge base by their hashes, so a push and a push back during
+the read cannot hide a project. GitHub names at most 300 files in a comparison. From
+300 files on, the controller compares the complete Git trees of both commits. It
+refuses a tree that GitHub truncates, which can happen in a very large repository.
+Comment the command there. These reads need only the registered contents permission.
+
+Changes to shared
+files or pipeline files select no project. Run `pulumi plan pipeline <name>` after
+such a change.
+
+An event passes the same signature, repository, base branch, operator and
+permission checks as a comment. Forks, other base branches, closed PRs and events for
+an older head are ignored with HTTP 200 and a reason. An unregistered sender gets 403
+and no PR reply. This includes bots that are not operators. Only `opened` and
+`synchronize` start a preview. Reopening a PR, marking it ready for review or
+changing its base does not. Draft PRs are previewed like others.
+
+Each skip notice names its commit. If GitHub does not answer an edit in time and applies
+it later, an older notice can come back until the next push. Compare its commit with the
+PR head.
+
+When several pushes arrive in one second, the controller checks the current PR head and
+the commits before and after each push. An older removal warning can stay until the next
+push, even if the project was restored and the run has no `notification_failed` flag.
+If GitHub does not return the head, existing notices stay and a newly removed project
+can still get its own notice. Check the commit on the notice before acting on it.
+
+GitHub does not resend a failed delivery by itself. Redeliver it from the webhook
+settings or comment `pulumi plan <folders>`. If one second holds the same push from
+the same commit twice, the second counts as a repeated delivery. Comment if the
+latest commit has no result.
+
+An automatic preview never requests, confirms or runs an apply or destroy. It is
+an ordinary folder preview, so `pulumi apply <folder>` can use it under the same
+gates. A pipeline step still needs `pulumi plan pipeline <name>`. Like every preview
+it replaces the target's latest preview. A push on one PR therefore invalidates the
+waiting preview of another PR for the same folder. Leave the setting off where
+Config0 or another system already previews the same targets.
+
 ### What authorizes a change
 
 The webhook validates the raw HMAC-SHA256 body, event, repository, matching
@@ -361,8 +436,7 @@ compares recorded state, while drift compares against AWS. Neither repairs
 drift. Destroy leaves the stack, history, state bucket and keys. Pulumi's own
 retention settings can leave physical resources in AWS.
 
-PRs show native totals (which can include stack and provider operations), managed
-counts and grouped step types. Only registered public types are named. Other
+PRs show planned changes, native totals, managed counts and grouped step types. Only registered public types are named. Other
 types are grouped as `other`. An unchanged step can be absent. Inspect the
 pinned source for resource details. Raw inputs, names, values, outputs,
 diagnostics, environment and exported state stay out of comments and registry.
@@ -375,6 +449,82 @@ for that folder. Neither changed nor failed drift invalidates an earlier
 preview or unused token. Investigate the result, reconcile state and review
 a fresh preview before requesting another confirmation. A normal preview
 still compares the program with recorded state.
+
+### Read a PR result
+
+The heading answers first. This example is from a preview of two folders.
+
+```text
+## ⚠️ Pulumi preview of 2 folders: 2 to delete, 1 to replace, 1 to update
+
+Commit `aaaaaaa`. Requested by ci-service.
+
+- ⚠️ `examples/messages` 2 to delete, 1 to replace
+- 📝 `examples/settings` 1 to update
+```
+
+* Failures come first, then deletions and replacements, then other changes.
+  Unchanged folders come last. Pipeline results keep their step numbers.
+* `1 to replace` is one resource. Its native create and delete phases are not added.
+  Stack and provider steps are left out when the grouped steps show a type. If a
+  count comes only from native totals, the result says so. The native totals
+  stay under **Run details and files** with the full commit, run ID and source links.
+* Deletes and replacements are red, creates are green and other changes are orange
+  in the grouped steps. Above 25 lines the list is folded.
+* A result too large for a comment keeps its totals, the result of every folder, the
+  advice and as many whole delete and replace entries as fit. It counts the change groups,
+  earlier applies and file links that are missing. A preview like this is marked failed
+  and cannot authorize a change. Preview fewer folders in one command.
+* If one folder fails or the run is interrupted, the results of finished siblings
+  stay, with any warning about an earlier apply. The incomplete review still cannot authorize a change.
+* A folder that its registration or `.openci_pulumi/config.yaml` blocks is named with
+  the reason, also next to folders that can change. No command is suggested for it. A
+  pipeline step needs the gates of every remaining folder. If one is closed, a request for
+  a later step names that gate instead of suggesting an earlier step.
+* The progress reply changes to a short note with a link once the run ends. If the
+  outcome is uncertain it says **result unknown** and **Do not resubmit**, even when the
+  result itself could not be posted.
+* An apply or destroy result names who requested and who confirmed it. If the
+  confirmation was rejected, for example because its token was used or expired, the result
+  says **Confirmation attempted by** instead. It names the requester only if known.
+* A drift finding does not make the check fail. The result suggests finding the cause
+  and never recommends an apply as the repair.
+
+**Another PR last applied here** appears on a preview and on the confirmation
+prompt if the latest apply to that target came from a different PR that is not
+merged. Your branch may lack those changes, so an update can remove or revert them.
+It also appears on a preview without changes. The notice gives the PR, who opened it
+and when it applied. The prompt checks GitHub again. If the lookup fails, the notice
+says that the merge status is unknown. It never blocks or locks anything. Applies from
+before the upgrade are found while their run records exist.
+
+If the record of an earlier apply cannot be read, the preview, the prompt and the console
+say that the **earlier applies could not be read**. The gates and the confirmation work as
+usual. An apply that changes nothing keeps the reference, so a later preview can find it.
+
+| How an apply ended | What the notice names afterwards |
+| --- | --- |
+| Succeeded with changes | That PR |
+| Succeeded, and Pulumi reported only unchanged, read or refreshed resources | The earlier PR, as before |
+| Failed before any change: `state changed`, `stack locked`, `wrong session`, `Bootstrap failed`, or refused at dispatch | The earlier PR, as before |
+| Any other failure, or no result | That PR as **tried to apply**, and the earlier PRs too |
+
+### Compared with openci-tf
+
+Both products lead with the outcome, list failures and destructive changes first and
+warn about an unmerged apply. The evidence differs.
+
+| Result | openci-tf | openci-pulumi |
+| --- | --- | --- |
+| Planned changes | Resource addresses and redacted field changes from a saved plan | Counts per operation and registered public type. No resource names or field values |
+| Replacement | Names the fields that force it | Counts only |
+| Apply | Applies the reviewed plan file | Runs the program again. Changes can differ from the preview |
+| Apply and destroy counts | Terraform's own result | Pulumi's native totals, which can include the stack and provider |
+| Failure | Redacted error text | A fixed failure category and where to look |
+| Drift commands | Pipelines | Folders or pipelines. The result gives native totals per folder, not which resources drifted |
+| Automatic previews | On by default for a new standalone repository | Off until you turn them on |
+| Files that select a folder | Any file under a configured folder | The three project inputs |
+| Busy folder in an automatic run | Skips that folder | Skips the whole run, because a preview locks all its targets first |
 
 This is a generic AWS resource inventory. The standalone SQS URL and Purpose
 checks still belong to the original trial.
@@ -419,6 +569,22 @@ Use consistent reads for the actual run and folder rows.
   status or index entry. Separate `progress` and `summary` sort keys reserve
   the acceptance and terminal PR replies. Each reservation lasts for the run
   retention period. The controller never retries a lost progress POST.
+* Runs started by a push carry `request_source=pull_request`, `event` and `before`, the
+  commit before the push or `opened`. They can
+  carry `skipped`, `removed_folders` and, like any PR run, `newer_head` or
+  `busy_folder`. In a run with `confirm`, `actor` sent the confirmation. It was accepted
+  only if the run also has `source_run_id`. `requested_by` names the requester if known.
+  A plan, apply or destroy can carry `blocked_folders`, whose repository config refuses
+  the change.
+  A previewed folder can carry `unmerged_apply` with the PR number, state, author,
+  apply time, check time and `complete`. If `complete` is false, that apply did not report
+  success, and `earlier` lists the older PRs in the same form. `apply_history_unknown` says
+  that an earlier apply could not be read. Stack rows keep
+  `last_apply` after the run expires. `prior_apply` holds its previous value while an
+  apply runs or its outcome is uncertain. Either can hold `unread_run_id`, the run of an
+  earlier apply that could not be read yet. The `skip#<trigger_id>#<repo>#<pr>/meta` row
+  holds the skip notice's comment ID, text, push time, commits and removed folders for 90 days.
+  `shown_removed` belongs to the text, and `removed_folders` lists what a sent comment told.
 * API acceptance writes the key reservation and run metadata together. The
   original deterministic request key now holds `api_run_id`. Earlier runs at
   that key remain replayable until expiry. Use the returned run ID for lookups.

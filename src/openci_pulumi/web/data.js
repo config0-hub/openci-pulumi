@@ -11,6 +11,23 @@ const execution=s=>s==='succeeded'?'Completed':['failed','infrastructure_error']
 
 const folderKey=(id,f)=>id+'.'+encodeURIComponent(f.name)
 
+// Match the counts in the PR result. Grouped steps leave out the stack and the
+// AWS provider. Phases of a replacement never add to the resource count.
+const phases=['create-replacement','delete-replaced','import-replacement','read-replacement']
+const neutral=['same','read','refresh']
+const destructive=op=>/delete|replace/.test(op)
+function planned(f){
+  const counts={}
+  for(const item of f.review||[])counts[item.op]=(counts[item.op]||0)+item.count
+  for(const [op,n] of Object.entries(f.changes||{}))if(n&&!counts[op])counts[op]=n
+  for(const op of neutral)delete counts[op]
+  if(counts.replace)for(const op of phases)delete counts[op]
+  return counts
+}
+// Worst result first. The sort keeps the order of equal folders.
+const severity=(f,plan)=>['failed','infrastructure_error'].includes(f.status)||f.uncertain?0:
+  f.drift||plan&&Object.keys(planned(f)).some(destructive)?1:plan&&Object.keys(planned(f)).length?2:3
+
 // One row per run in Runs. Target history includes individual siblings from
 // multi-folder runs, independent of sorting, quick filters and pagination.
 function describe(run,folders,key){
@@ -28,13 +45,18 @@ function describe(run,folders,key){
     outcome==='succeeded'&&(!batch||run.drift===false)&&complete&&folders.every(f=>f.drift===false)?'Clean':'Unknown'
   const changes={}
   for(const f of folders)for(const [op,n] of Object.entries(f.changes||{}))changes[op]=(changes[op]||0)+n
+  const counts=plan?{}:changes
+  if(plan)for(const f of folders)for(const [op,n] of Object.entries(planned(f)))counts[op]=(counts[op]||0)+n
   const risks=[]
-  if(plan&&changes.delete)risks.push(changes.delete+' delete'+(changes.delete>1?'s':''))
-  if(plan&&Object.keys(changes).some(op=>changes[op]&&op.includes('replace')))risks.push('Replacement')
+  if(plan&&counts.delete)risks.push(counts.delete+' delete'+(counts.delete>1?'s':''))
+  if(plan&&Object.keys(counts).some(op=>op.includes('replace')))risks.push('Replacement')
   const risk=risks.length>0
   const expired=plan&&run.pr&&run.review_published&&snapshot>=run.created*1000+3600000
-  const attention=failed||risk||expired||run.notification_failed||(drift&&finding!=='Clean')||(!running&&!complete&&!run.intent)
-  return {...run,key,folders,target,drift,plan,failed,running,finding,changes,risks,risk,expired,attention,complete,
+  const unmerged=folders.filter(f=>f.unmerged_apply)
+  // A drift row with known targets depends on later checks. See openFinding.
+  const attention=run.notification_failed||(drift&&folders.length?false:
+    failed||risk||expired||unmerged.length>0||(!running&&!complete&&!run.intent&&!run.skipped))
+  return {...run,key,folders,target,drift,plan,failed,running,finding,changes,counts,risks,risk,expired,unmerged,attention,complete,
     verb:verbs[run.action]+(run.intent?' request':''),execution:state,
     uncertain:folders.some(f=>f.uncertain),stack:single?.stack,
     time:run.created*1000,region:folders.find(f=>f.region)?.region,
@@ -55,8 +77,21 @@ function populate(data){
     })
     return row
   })
+  // Count every run first, because findings of one target can sit in different runs.
+  for(const r of records.values()){
+    if(!r.drift||!r.folders.length)continue
+    const parts=r.identity?[r]:r.folders.map(f=>records.get(folderKey(r.id,f)))
+    r.attention=!!r.attention||parts.some(openFinding)
+  }
   checks=[...historyByTarget.values()].map(history=>history.find(r=>r.drift)).filter(Boolean)
     .sort((a,b)=>b.time-a.time)
+}
+// A newer conclusive check settles an older finding of the same target only.
+// A failed or unfinished check never clears drift that an earlier one found.
+function openFinding(check){
+  if(check.finding==='Clean'||check.running)return false
+  const later=targetRuns(check).slice(0,targetRuns(check).indexOf(check)).filter(t=>t.drift&&!t.running)
+  return !later.some(t=>check.finding==='Unknown'||t.finding!=='Unknown')
 }
 const targetRuns=r=>historyByTarget.get(r.identity)||[]
 const latestDrift=r=>targetRuns(r).find(t=>t.drift)

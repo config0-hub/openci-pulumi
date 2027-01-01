@@ -21,6 +21,7 @@ const action=(cmd,icon,label,cls='btn')=>`<button type="button" class="${cls}" d
 const copy=(val,label)=>`<button class="iconbtn copy" data-copy="${esc(val)}" aria-label="Copy ${label}" title="Copy ${label}">${ico('copy',14)}</button>`
 const url=(id='',page=view)=>'#/pulumi/'+page+(id?'/'+id:'')
 const sourceLabel=r=>r.pr?'#'+r.pr:r.github?'GitHub':'API'
+const automatic=r=>r.automatic?'<span class="auto">Automatic</span>':''
 const sourceLink=r=>r.pr?`<a class="link" href="https://github.com/${esc(r.repo)}/pull/${r.pr}" target="_blank" rel="noopener noreferrer">${ico('git-pull-request',15)}#${r.pr}</a>`:sourceLabel(r)
 const nav=(to,text,count)=>`<a href="${url('',to)}" ${to===view?'aria-current="page"':''}>${ico(to==='runs'?'circle-play':'radar',18)}${text}<span class="nav-count">${count}</span></a>`
 function themeButton(){
@@ -86,7 +87,7 @@ function list(){
       <button class="shift after" aria-controls="tabs" aria-label="Show more filters" data-shift="1" hidden>${ico('chevron-right',19)}</button>
     </div>
     <div class="controls">
-     <div class="search">${ico('search',16)}<input type="search" aria-label="Search ${view}" id="search" autocomplete="off" spellcheck="false" placeholder="Search target, PR, commit or run ID" value="${esc(state.query)}"><kbd>/</kbd></div>
+     <div class="search">${ico('search',16)}<input type="search" aria-label="Search ${view}" id="search" autocomplete="off" spellcheck="false" placeholder="Search target, type, PR, commit or run" value="${esc(state.query)}"><kbd>/</kbd></div>
      <label class="btn repo">${ico('github',16)}${select('repo','Repository',[...new Set(rows.map(r=>r.repo))].sort(),'All repositories')}${ico('chevron-down',14)}</label>
      <button class="btn filter" data-act="filters" aria-expanded="${state.filtersOpen}" aria-controls="filters">${ico('list-filter',17)}Filters<span id="fcount"></span></button>
      ${mapMode()?`<select id="maporder" data-order aria-label="Sort runs" title="Group each page by repository in order of first match">${orderOptions}</select>`:''}
@@ -134,11 +135,13 @@ function scopeRows(){
     if(['repo','region','execution','verb'].some(k=>state[k]&&r[k]!==state[k]))return false
     if(state.when&&snapshot-r.time>({'Last hour':1,'Last 24 hours':24,'Last 3 days':72}[state.when]*36e5))return false
     const text=[r.id,r.sha,r.repo,r.actor,sourceLabel(r),r.pipeline,r.target,r.region,r.verb,r.execution,r.finding,
-      r.risk?'risky':'',r.expired?'expired':'',...r.folders.flatMap(f=>[f.name,f.project,f.stack,f.account,f.execution_id])].join(' ').toLowerCase()
+      r.risk?'risky':'',r.expired?'expired':'',r.automatic?'automatic':'',r.skipped?'skipped':'',r.requested_by,
+      r.unmerged.length?'unmerged':'',...(r.removed_folders||[]),
+      ...r.folders.flatMap(f=>[f.name,f.project,f.stack,f.account,f.execution_id,...(f.review||[]).map(item=>item.type)])].join(' ').toLowerCase()
     return terms.every(q=>text.includes(q))
   })
 }
-const quickTitles={attention:'Failed runs, risky or expired plans, detected or unknown drift',risk:'Plans with destructive changes',unknown:'No conclusive drift evidence',clean:'A successful check explicitly reported no differences'}
+const quickTitles={attention:'Failed runs, risky or expired plans, unmerged applies, open drift findings',risk:'Plans with destructive changes',unknown:'No conclusive drift evidence',clean:'A successful check explicitly reported no differences'}
 function pagination(pages){
   const index=state.page
   const visible=[...new Set([0,index-1,index,index+1,pages-1])].filter(n=>n>=0&&n<pages)
@@ -196,17 +199,19 @@ function result(r){
   if(r.failed)return '<span class="bad">Failed</span>'
   if(r.running)return '<span class="muted">'+(r.status==='accepted'?'Accepted':'Running…')+'</span>'
   if(r.intent)return '<span>Intent issued</span>'
+  if(r.skipped)return '<span class="muted">Skipped</span>'
   if(!r.complete)return '<span class="muted">Incomplete</span>'
   if(r.action==='report')return '<span>'+r.folders.reduce((n,f)=>n+f.managed,0)+' managed</span>'
   const warning=warningLabel(r)
-  const totals=['create','update','delete']
+  const totals=['create','update','replace','delete']
   const counts=totals.map((op,i)=>{
-    const n=r.changes[op]||0
-    return `<span class="op o${i} ${n?'':'zero'}" title="${op} ${n}" aria-label="${op} ${n}">${['+','~','−'][i]}${n}</span>`
+    const n=r.counts[op]||0
+    return op==='replace'&&!n?'':`<span class="op o${Math.min(i,2)} ${n?'':'zero'}" title="${op} ${n}" aria-label="${op} ${n}">${['+','~','±','−'][i]}${n}</span>`
   }).join('')
-  const other=Object.keys(r.changes).some(k=>!totals.includes(k)&&k!=='same'&&r.changes[k])
-  if(!warning&&!other&&!totals.some(op=>r.changes[op]))return '<span class="muted">No changes</span>'
-  return `<div class="numbers">${other?"See details":counts}${warning?`<span class="risk">${ico('triangle-alert',15)}${warning}</span>`:''}</div>`
+  const other=Object.keys(r.counts).some(k=>!totals.includes(k)&&k!=='same'&&r.counts[k])
+  const earlier=r.unmerged.length?`<span class="risk">${ico('git-fork',14)}Unmerged PR</span>`:''
+  if(!warning&&!other&&!earlier&&!totals.some(op=>r.counts[op]))return '<span class="muted">No changes</span>'
+  return `<div class="numbers">${other?"See details":counts}${warning?`<span class="risk">${ico('triangle-alert',15)}${warning}</span>`:''}${earlier}</div>`
 }
 function historyStrip(r){
   return `<div class="strip" role="group" aria-label="Checks, oldest to newest">${targetRuns(r).filter(t=>t.drift).slice(0,4).reverse().map(t=>{
@@ -221,7 +226,7 @@ function row(r){
   const drift=isDrift()
   const anchor=label=>runLink(r,label)
   const target=`<td class="target"><strong>${drift?anchor(esc(r.target)):esc(r.target)}</strong><small>${esc(r.repo)}${stackLabel(r)}</small></td>`
-  const run=`<td class="run"><div>${rowIcon(r)}<div>${anchor(r.verb)}<small class="mono">${r.id.slice(0,8)}</small></div></div></td>`
+  const run=`<td class="run"><div>${rowIcon(r)}<div>${anchor(r.verb)}<small class="mono">${r.id.slice(0,8)}</small>${automatic(r)}</div></div></td>`
   const exec=`<td class="exec">${status(r.execution)}</td>`
   return `<tr data-key="${r.key}">
     ${drift?target+`<td class="out">${status(r.finding)}</td>`+exec+`<td class="trend">${historyStrip(r)}</td>`:run+target+`<td class="out">${result(r)}</td>`+exec}
