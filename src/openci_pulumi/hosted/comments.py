@@ -928,8 +928,11 @@ def accepted(run, ready_at=None):
     return f"{text}\n\n{line}"
 
 
-def settled(run, url, rows=(), settings=None):
-    """Replace the progress text once the run is over. Never call an uncertain run finished."""
+def settled(run, url, rows=(), settings=None, posted=True):
+    """Replace the progress text once the run is over. Never call an uncertain run finished.
+
+    Nobody knows whether the result is on the PR if posted is None.
+    """
     action, status = run["action"], run["status"]
     advice, result = "", "ended"
     if status == "infrastructure_error":
@@ -946,10 +949,13 @@ def settled(run, url, rows=(), settings=None):
     text = f"**Pulumi {NAMES[action]}{f' of {name}' if name else ''}: {result}.**"
     if url:
         text += f" [See the result]({url})."
+    elif posted is None:
+        text += (
+            " It is not confirmed that its result was posted here. Look on this pull request, then check "
+            "the registry or the console."
+        )
     elif run.get("notification_failed"):
         text += " Its result could not be posted here. Check the registry or the console."
-    elif run.get("reason") == INTERRUPTED:
-        text += " Its result may be missing here. Check the registry or the console."
     else:
         text += " See the result below."
     if advice:

@@ -152,7 +152,9 @@ def check_unused(db, run, intent):
     except (BotoCoreError, ClientError):
         return
     require(used is False, gates.USED_TOKEN)
-    run.update(confirm_unused=not run["busy_run"].get("same_confirmation"))
+    # An unknown holder can be the run that is about to use this same token.
+    holder = run["busy_run"]
+    run.update(confirm_unused="run_id" in holder and not holder.get("same_confirmation"))
 
 
 def edit(git, number, text):
@@ -241,7 +243,7 @@ def refused(exc):
     return isinstance(exc, Failure) and not isinstance(exc, Unconfirmed)
 
 
-def settle(db, git, run, url, rows, shown=None):
+def settle(db, git, run, url, rows, shown, reviewed):
     """Replace the progress text of a finished run. This never changes its outcome."""
     if not bound(git, run):
         return
@@ -250,7 +252,8 @@ def settle(db, git, run, url, rows, shown=None):
         # Never cover a result that already stands in the same comment.
         if progress and "comment_id" in progress and progress["comment_id"] != shown:
             number = progress["comment_id"]
-            text = keep_record(run, number, comments.settled(run, url, rows, git.settings))
+            text = comments.settled(run, url, rows, git.settings, posted=reviewed)
+            text = keep_record(run, number, text)
             require(edit(git, number, text) is not None, "End not shown")
     except Exception:
         logging.warning("Could not settle the progress reply of run %s", run["run_id"])
@@ -620,7 +623,7 @@ def finish(db, git, run, failure=None):
     db.put(run)
     result = release(db, run)
     if git and run["ingress_source"] == "github":
-        settle(db, git, run, url, rows, shown)
+        settle(db, git, run, url, rows, shown, reviewed)
         follow_up(db, git, run, rows, shown, url, reviewed)
     return result
 
@@ -633,7 +636,7 @@ def report_abort(db, git, run, claimed):
     rows = [db.get(run["pk"], folder_key(folder)) for folder in run.get("jobs", [])]
     url = shown = None
     if not claimed and "confirm" not in run:
-        settle(db, git, run, None, rows)
+        settle(db, git, run, None, rows, None, None)
         return follow_up(db, git, run, rows, None, None, None)
     intent = gates.asked(db, run)
     if run["action"] in gates.PREVIEW.values():
@@ -652,9 +655,11 @@ def report_abort(db, git, run, claimed):
         shown, url = reply.get("id"), link(git, reply)
     except (Failure, HTTPException, OSError, ValueError, RuntimeError) as exc:
         run["notification_failed"] = True
-        if reviewed:
+        if not claimed:
+            reviewed = None  # The earlier attempt can have posted it.
+        elif reviewed:
             reviewed = False if refused(exc) else None
-    settle(db, git, run, url, rows, shown)
+    settle(db, git, run, url, rows, shown, reviewed)
     if run.get("notification_failed"):
         db.put(run)
     follow_up(db, git, run, rows, shown, url, reviewed)

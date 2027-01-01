@@ -513,7 +513,8 @@ Commit `aaaaaaa`. Requested by ci-service.
   a later step names that gate instead of suggesting an earlier step.
 * The progress reply of a read changes to a short note with a link once the run ends. If the
   outcome is uncertain it says **result unknown** and **Do not resubmit**, even when the
-  result itself could not be posted.
+  result itself could not be posted. If GitHub's answer was lost, it says that the result is not
+  confirmed, so look on the PR first.
 * **Review only** comes before the changes if the account gate, the registration or the
   repository blocks every apply or destroy that could follow. It names the closed gate.
 * **Nothing was changed by this run** appears only if an apply or destroy provably ended before
@@ -691,7 +692,8 @@ Use consistent reads for the actual run and folder rows.
   the change. `busy_run` gives the run ID, action and PR number of the run that held `busy_folder`
   and whether it had `ended`. With `releasing`, that run had settled every job and was only
   dropping its locks. `same_confirmation` says that it came from the same token.
-  `confirm_unused` is true only if the registry showed the token as unused at that moment.
+  `confirm_unused` is true only if the registry showed the token as unused at that moment and the
+  run that held the folder is known and did not come from the same token.
   `reasons` lists every problem that kept a folder from running, each starting with the folder.
   A confirmed run keeps the `request` with the comment ID and the public record of its confirmation.
   `commit_status_failed` says that at least one commit status was not reported.

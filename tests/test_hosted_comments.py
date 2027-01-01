@@ -419,6 +419,7 @@ def test_unconfirmed_review_is_not_called_unpublished(host, monkeypatch, lost):
             host.step("finish")
         host.step("abort")
         assert "Planning" not in host.shown(1) and "result unknown" in host.shown(1)
+    assert "could not be posted" not in host.shown(1) and "Look on this pull request" in host.shown(1)
     # The review is on the PR, but the controller cannot know that.
     assert len(host.comments) == 2 and "1 to update" in head(host.comments[1])
     (entry,) = host.statuses
@@ -570,7 +571,7 @@ def test_ended_holder_that_still_releases_needs_no_operator(host, monkeypatch):
     assert "was not used" in confirm and "owner" not in host.db.get("stack#" + IDENTITY)
 
 
-@pytest.mark.parametrize("moment", ["used", "locked", "unread"])
+@pytest.mark.parametrize("moment", ["used", "locked", "unread", "locked by unread"])
 def test_second_confirmation_never_calls_an_active_one_unused(host, monkeypatch, moment):
     prompt = change(host)
     command = "pulumi apply confirm " + host.token()
@@ -584,7 +585,7 @@ def test_second_confirmation_never_calls_an_active_one_unused(host, monkeypatch,
 
     def racing(git, run):
         found = preflight(git, run)
-        if run["run_id"] == second and moment != "locked":
+        if run["run_id"] == second and not moment.startswith("locked"):
             # The first run takes the lock and the token after the second one read it as unused.
             host.run_id = first
             raced.append(host.step("prepare")["wait"])
@@ -594,15 +595,18 @@ def test_second_confirmation_never_calls_an_active_one_unused(host, monkeypatch,
         return found
 
     def locked(*args):
-        if moment == "locked" and not raced:
+        if moment.startswith("locked") and not raced:
             raced.append(1)
-            second_step()
+            with monkeypatch.context() as patch:
+                if moment == "locked by unread":
+                    unread(patch, lambda pk, sk: pk == "run#" + first)
+                second_step()
         return check(*args)
 
     monkeypatch.setattr(workflow, "preflight", racing)
     monkeypatch.setattr(workflow, "check_mutation", locked)
     host.run_id = first
-    if moment == "locked":
+    if moment.startswith("locked"):
         host.step("prepare")
     else:
         second_step()
@@ -630,6 +634,17 @@ def test_all_problems_of_a_folder_are_named_at_once(host):
     assert "private" not in text and "private" not in str(host.db.table.scan())
     assert host.statuses[0]["description"].startswith("Not previewed: 3 problems. Invalid folder gate")
     assert not host.requests
+
+
+def test_unknown_key_hides_no_wrong_gate(host):
+    host.overrides[FOLDER + "/.openci_pulumi/config.yaml"] = "private-key: 1\ndestroy: 1"
+    run = host.run("pulumi plan " + FOLDER, "failed")
+    name = f"{FOLDER}/.openci_pulumi/config.yaml"
+    assert [text.split(".")[0] for text in run["reasons"]] == [
+        f"`{FOLDER}` Invalid gates in `{FOLDER}/",
+        f"`{FOLDER}` Invalid folder gate `destroy` in `{FOLDER}/",
+    ]
+    assert host.comments[-1].count(name) >= 2 and "private" not in host.comments[-1]
 
 
 def test_known_problem_survives_a_lost_read_of_the_next_file(host, monkeypatch):

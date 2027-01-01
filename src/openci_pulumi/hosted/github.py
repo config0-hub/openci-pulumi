@@ -175,10 +175,10 @@ def load_yaml(filename, source):
 def folder_gates(filename, source, binding):
     """Return the parsed file and both gates. Name every gate that is wrong."""
     data = load_yaml(filename, source)
-    require(
-        isinstance(data, dict) and set(data) <= {"apply", "destroy"}, f"Invalid gates in `{filename}`"
-    )
+    require(isinstance(data, dict), f"Invalid gates in `{filename}`")
     gates, wrong = {}, []
+    if not set(data) <= {"apply", "destroy"}:
+        wrong.append(f"Invalid gates in `{filename}`")
     for action in ("apply", "destroy"):
         block = data.get(action, {"allow": False})
         if isinstance(block, dict) and set(block) == {"allow"} and type(block["allow"]) is bool:

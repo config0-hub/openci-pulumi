@@ -179,7 +179,7 @@ def lose_result(host, monkeypatch):
 
     def refuse_result(self, pr, text):
         if "accepted" not in text:
-            raise OSError("private-value")
+            raise github.Failure("GitHub request failed")
         return post(self, pr, text)
 
     def refuse_prompt(self, number, text):
