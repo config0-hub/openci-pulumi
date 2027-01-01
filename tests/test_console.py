@@ -475,6 +475,9 @@ def result_runs(host):
     row.update(changes={"create": 6, "delete": 2, "replace": 1, "same": 1}, review=review)
     row.update(review_types=sorted({item["type"] for item in review}))
     host.db.put(row)
+    row = host.db.get(plan["pk"], folder_key(OTHER))
+    row["apply_history_unknown"] = True
+    host.db.put(row)
     host.now += 10
     skipped = automatic(host, "README.md", OTHER + "/Pulumi.yaml", status="removed")
     host.now += 10
@@ -504,6 +507,7 @@ def test_result_fields(host, result_runs):
         pr_number=5, state="open", complete=False, applied_at=1796000000, author="sam"
     )
     assert "unmerged_apply" not in plan["folders"][1]
+    assert [folder.get("apply_history_unknown") for folder in plan["folders"]] == [None, True]
     assert skipped["skipped"] is True and skipped["removed_folders"] == [OTHER]
     assert skipped["folders"] == [] and skipped["removed_count"] == 1
     assert "automatic" not in runs[result_runs["failed"]["run_id"]]

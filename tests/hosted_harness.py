@@ -29,6 +29,10 @@ REGION = "us-east-1"
 IDENTITY = "pulumistate/messages"
 
 
+def blob(name, version):
+    return dict(path=name, mode="100644", type="blob", sha=str(version) * 40)
+
+
 class Harness:
     comment_id = 0
     head = SHA
@@ -53,6 +57,8 @@ class Harness:
         self.edits = {}
         self.pulls = {}
         self.files = []
+        self.diffs = {}
+        self.trees = {}
         self.pushed = "2026-12-01T10:00:00Z"
         self.settings = json.loads(Path("infra/registration.example.json").read_text())
         self.settings.update(webhook_secret="s" * 32, enable_apply=True, external_id="external")
@@ -132,9 +138,8 @@ class Harness:
                 "updated_at": self.pushed,
                 "changed_files": len(self.files),
             }
-        if path.startswith("pulls/7/files"):
-            size, page = (int(part.split("=")[1]) for part in path.split("?")[1].split("&"))
-            return self.files[(page - 1) * size : page * size]
+        if path.startswith(("compare/", "git/")):
+            return self.objects(path)
         if path.removeprefix("pulls/").isdigit():
             return self.pulls[int(path.removeprefix("pulls/"))]
         if path.startswith("pulls/7/reviews"):
@@ -162,6 +167,27 @@ class Harness:
             "size": len(blob),
             "encoding": "base64",
             "content": base64.b64encode(blob).decode(),
+        }
+
+    def objects(self, path):
+        """Answers that depend only on the commits or trees in the path, never on the live head."""
+        if path.startswith("git/trees/"):
+            sha = path.removeprefix("git/trees/").removesuffix("?recursive=1")
+            return {"sha": sha, "truncated": False, "tree": self.trees[sha]}
+        sha = path.removeprefix("git/commits/").split("...")[-1].removesuffix("?per_page=1")
+        files = self.diffs.get(sha, self.files)
+        same = [dict(path="docs", mode="040000", type="tree", sha="0" * 40), blob("docs/same.md", 0)]
+        before = [f.get("previous_filename", f["filename"]) for f in files if f["status"] != "added"]
+        after = [f["filename"] for f in files if f["status"] != "removed"]
+        base_tree, head_tree = (github.digest([side, sha])[:40] for side in ("base", "head"))
+        self.trees[base_tree] = same + [blob(name, 1) for name in before]
+        self.trees[head_tree] = same + [blob(name, 2) for name in after]
+        if path.startswith("git/commits/"):
+            return {"sha": sha, "tree": {"sha": head_tree}}
+        assert path.startswith(f"compare/{self.base_sha}...")
+        return {
+            "merge_base_commit": {"sha": "d" * 40, "commit": {"tree": {"sha": base_tree}}},
+            "files": files[:300],
         }
 
     def aws(self, service, **kwargs):

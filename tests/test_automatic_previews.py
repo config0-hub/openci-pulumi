@@ -233,7 +233,7 @@ def test_new_push_never_inherits_the_result(auto, when):
 
         def move(path, body=None):
             answer = listing(path, body)
-            if "/files" in path:
+            if path.startswith("compare/"):
                 auto.head = newer
             return answer
 
@@ -318,13 +318,135 @@ def test_newly_removed_project_gets_its_own_notice(auto):
     assert len(auto.comments) == 4
 
 
+def notice(host):
+    return host.db.get(f"skip#demo#{host.settings['repo']}#7")
+
+
+def overlap(host, method, newer, lost=False):
+    """Run a newer push between the moment an older one writes to GitHub and the answer it gets."""
+    answer, old = host.answer, host.run_id
+
+    def delayed(path, body=None, method_=None, limit=None):
+        if (method_ or ("POST" if body else "GET")) == method:
+            host.answer = answer
+            newer()
+            host.run_id = old
+            if lost:
+                raise OSError("private-value")
+        return answer(path, body, method_, limit)
+
+    host.answer = delayed
+
+
+def begin_push(host, head, minute, *files):
+    host.head, host.pushed, host.files = head * 40, f"2026-12-01T10:{minute:02}:00Z", files
+    host.run_id = host.accept(host.push(before="0" * 40))["run_id"]
+    host.step("prepare")
+
+
+GONE = changed(FOLDER + "/Pulumi.yaml", status="removed")
+
+
+@pytest.mark.parametrize("minute", [1, 2])
+def test_slow_edit_of_an_older_push_is_corrected(auto, minute):
+    auto.files = GONE
+    auto.run(auto.push())
+
+    def restore():
+        begin_push(auto, "c", 2, *changed("README.md"))
+        auto.step("finish")
+        assert "ccccccc" in auto.edits[1]
+
+    begin_push(auto, "b", minute, *GONE)
+    overlap(auto, "PATCH", restore)
+    auto.step("finish")
+    assert "ccccccc" in auto.edits[1] and "no registered project changed" in auto.edits[1]
+    assert len(auto.comments) == 1 and notice(auto)["removed_folders"] == []
+    assert auto.db.get("run#" + auto.run_id)["status"] == "succeeded"
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_slow_post_of_an_older_push_is_corrected(auto, first):
+    """A newly removed project posts a new notice. It can arrive after the folder is back."""
+    if not first:
+        auto.files = []
+        auto.run(auto.push())
+
+    def restore():
+        begin_push(auto, "c", 2, *changed("README.md"))
+        auto.step("finish")
+
+    begin_push(auto, "b", 1, *GONE)
+    overlap(auto, "POST", restore)
+    auto.step("finish")
+    last = len(auto.comments)
+    assert last == 2 and "bbbbbbb" in auto.comments[-1] and "ccccccc" in auto.edits[last]
+    assert "no registered project changed" in auto.edits[last]
+    assert notice(auto)["comment_id"] == last and notice(auto)["removed_folders"] == []
+    # The next push edits that one. A new removal still gets its own notice.
+    begin_push(auto, "d", 3)
+    auto.step("finish")
+    assert len(auto.comments) == last and "ddddddd" in auto.edits[last]
+    begin_push(auto, "e", 4, *GONE)
+    auto.step("finish")
+    assert len(auto.comments) == last + 1
+
+
+def test_third_push_during_the_correction_wins(auto):
+    auto.files = GONE
+    auto.run(auto.push())
+
+    def push(head, minute):
+        begin_push(auto, head, minute)
+        auto.step("finish")
+
+    def second():
+        push("c", 2)
+        # The correction of the first slow edit is slow too.
+        overlap(auto, "PATCH", lambda: push("d", 3))
+
+    begin_push(auto, "b", 1, *GONE)
+    overlap(auto, "PATCH", second)
+    auto.step("finish")
+    assert "ddddddd" in auto.edits[1] and "ddddddd" in notice(auto)["text"]
+
+
+def test_lost_notice_post_is_not_recorded_as_told(auto):
+    begin_push(auto, "b", 1, *GONE)
+    overlap(auto, "POST", lambda: None, lost=True)
+    auto.step("finish")
+    run = auto.db.get("run#" + auto.run_id)
+    assert run["notification_failed"] and not auto.comments and "comment_id" not in notice(auto)
+    begin_push(auto, "c", 2, *GONE)
+    auto.step("finish")
+    assert len(auto.comments) == 1 and notice(auto)["removed_folders"] == [FOLDER]
+
+
+def test_repeated_skip_delivery_writes_nothing(auto):
+    auto.files = GONE
+    event = auto.push()
+    auto.run(event)
+    assert auto.accept(event)["created"] is False
+    auto.step("prepare")
+    auto.step("finish")
+    assert len(auto.comments) == 1 and not auto.edits
+
+
+def test_removal_never_asks_for_a_destroy(auto):
+    auto.files = GONE
+    auto.run(auto.push())
+    (text,) = auto.comments
+    assert "as of this commit" in text and "Nothing was destroyed" in text
+    assert "does not require a destroy" in text and "Only if you no longer want them" in text
+    assert "pulumi destroy" not in text and "plan --destroy" not in text
+
+
 def test_skip_notice_from_before_the_upgrade_is_edited(auto):
     auto.files = []
     auto.run(auto.push())
-    key = f"skip#demo#{auto.settings['repo']}#7"
-    notice = auto.db.get(key)
-    del notice["pushed_at"], notice["removed_folders"]
-    auto.db.put(notice)
+    row = notice(auto)
+    del row["pushed_at"], row["removed_folders"], row["text"]
+    auto.db.put(row)
     auto.pushed = LATER
     auto.run(auto.push())
     assert len(auto.comments) == 1 and 1 in auto.edits
@@ -360,24 +482,116 @@ def test_rename_counts_for_both_projects(auto):
     assert run["jobs"] == [FOLDER] and run["removed_folders"] == [OTHER]
 
 
-@pytest.mark.parametrize("pages", [1, 3])
-def test_every_page_of_changed_files_is_read(auto, pages):
-    filler = changed(*(f"docs/{n}.md" for n in range((pages - 1) * github.FILE_PAGE)))
-    auto.files = [*filler, *changed(FOLDER + "/__main__.py")]
+def many(count, *last):
+    """A PR of this many files that ends with the named ones."""
+    return [*changed(*(f"docs/{n}.md" for n in range(count - len(last)))), *last]
+
+
+def watch(host):
+    """Record every path that reads GitHub."""
+    paths, answer = [], host.github
+
+    def record(path, body=None):
+        paths.append(path)
+        return answer(path, body)
+
+    host.github = record
+    return paths
+
+
+@pytest.mark.parametrize("count", [1, 101, 299, 300, 301, 3000])
+def test_every_changed_file_is_read_from_pinned_commits(auto, count):
+    auto.files = many(count, *changed(FOLDER + "/__main__.py"))
+    paths = watch(auto)
+    assert auto.run(auto.push())["jobs"] == [FOLDER]
+    assert not [path for path in paths if "/files" in path]
+    assert len([path for path in paths if path.startswith(("compare/", "git/"))]) == (
+        1 if count < 300 else 4
+    )
+    assert "private-value" not in str([auto.comments, auto.edits, auto.db.table.scan()])
+
+
+@pytest.mark.parametrize("count", [2, 101, 301])
+def test_push_and_push_back_while_listing_hides_no_project(auto, count):
+    """The live list shows the other head, with the same count, between two reads of this head."""
+    mine = many(count, *changed(FOLDER + "/__main__.py", OTHER + "/__main__.py"))
+    other = many(count, *changed(FOLDER + "/__main__.py", "z/README.md"))
+    here, there = auto.head, "b" * 40
+    auto.diffs = {here: mine, there: other}
+    auto.files = mine
+    answer = auto.github
+
+    def moving(path, body=None):
+        if path.startswith("pulls/7/files"):
+            size, page = (int(part.split("=")[1]) for part in path.split("?")[1].split("&"))
+            return (other if page * size >= count else mine)[(page - 1) * size : page * size]
+        if path.startswith(("compare/", "git/")):
+            auto.head, auto.files = there, other
+            try:
+                return answer(path, body)
+            finally:
+                auto.head, auto.files = here, mine
+        return answer(path, body)
+
+    auto.github = moving
+    assert auto.run(auto.push())["jobs"] == [FOLDER, OTHER]
+
+
+def test_large_pr_keeps_the_rules_for_removed_and_renamed_inputs(auto):
+    auto.files = many(
+        400,
+        *changed(FOLDER + "/Pulumi.yaml", status="added"),
+        *changed("old/x.py", status="renamed", previous_filename=OTHER + "/__main__.py"),
+    )
+    run = auto.run(auto.push())
+    assert run["jobs"] == [FOLDER] and run["removed_folders"] == [OTHER]
+
+
+def test_changed_file_mode_in_a_large_pr_selects_the_project(auto):
+    auto.files = many(300, *changed(FOLDER + "/__main__.py"))
+    answer = auto.github
+
+    def same_content(path, body=None):
+        data = answer(path, body)
+        for entry in data["tree"] if path.startswith("git/trees/") else []:
+            if entry["path"].startswith(FOLDER):
+                entry.update(mode="100755" if entry["sha"][0] == "2" else "100644", sha="1" * 40)
+        return data
+
+    auto.github = same_content
     assert auto.run(auto.push())["jobs"] == [FOLDER]
 
 
-def test_repeated_file_across_pages_is_an_incomplete_list(auto):
-    """The count matches, but a file is missing behind the one that GitHub listed twice."""
-    auto.files = changed(*(f"docs/{n}.md" for n in range(github.FILE_PAGE)), FOLDER + "/__main__.py")
-    listing = auto.github
+@pytest.mark.parametrize(
+    "count,part,change",
+    [
+        (101, "compare/", dict(files=many(100))),
+        (101, "compare/", dict(files=many(100) + many(1))),
+        (101, "compare/", dict(files=None)),
+        (301, "compare/", dict(merge_base_commit=None)),
+        (301, "git/trees/", dict(truncated=True)),
+        (301, "git/trees/", dict(truncated=None)),
+        (301, "git/trees/", dict(sha="f" * 40)),
+        (301, "git/trees/", dict(tree=[])),
+        (301, "git/commits/", dict(tree=dict(sha="main"))),
+        (301, "git/", None),
+    ],
+)
+def test_incomplete_or_unavailable_comparison_is_refused(auto, count, part, change):
+    auto.files = many(count, *changed(FOLDER + "/__main__.py"))
+    answer = auto.github
 
-    def shifted(path, body=None):
-        return auto.files[:1] if path.endswith("&page=2") else listing(path, body)
+    def partial(path, body=None):
+        if not path.startswith(part):
+            return answer(path, body)
+        if change is None:
+            raise github.Failure("GitHub request failed")
+        return answer(path, body) | change
 
-    auto.github = shifted
+    auto.github = partial
     run = auto.run(auto.push(), "failed")
-    assert "incomplete list" in run["reason"] and "skipped" not in run and not auto.requests
+    assert "complete list of changed files" in run["reason"] and "skipped" not in run
+    assert "Comment `pulumi plan`" in auto.comments[-1] and not auto.requests
 
 
 @pytest.mark.parametrize("field", ["base", "count"])
@@ -387,7 +601,7 @@ def test_diff_that_moves_while_listing_is_refused(auto, field):
 
     def move(path, body=None):
         answer = listing(path, body)
-        if "/files" in path:
+        if path.startswith("compare/"):
             auto.files = [*auto.files, *changed("docs/new.md")] if field == "count" else auto.files
             auto.base_sha = "f" * 40 if field == "base" else auto.base_sha
         return answer

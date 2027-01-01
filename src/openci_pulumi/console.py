@@ -153,6 +153,8 @@ def folder_view(run, name, row):
             result["drift"] = changed
     if checked["outcome"] == "previewed" and (found := unmerged_view(row.get("unmerged_apply"))):
         result["unmerged_apply"] = found
+    if checked["outcome"] == "previewed" and row.get("apply_history_unknown") is True:
+        result["apply_history_unknown"] = True
     return result
 
 

@@ -124,7 +124,7 @@ def settle(db, git, run, url, rows):
     try:
         progress = db.get(run["pk"], "progress")
         if progress and "comment_id" in progress:
-            git.edit(progress["comment_id"], comments.settled(run, url, rows))
+            git.edit(progress["comment_id"], comments.settled(run, url, rows, git.settings))
     except Exception:
         logging.warning("Could not settle the progress reply of run %s", run["run_id"])
 
@@ -186,7 +186,7 @@ def prepare(db, git, run):
         run["read_pins"] = {name: cfg["pin"] for name, cfg in configs.items()}
     for action, preview in gates.PREVIEW.items():
         blocked = [name for name in names if configs[name][action] is not True]
-        if run["action"] == preview and blocked:
+        if run["action"] in (action, preview) and blocked:
             run.update(blocked_folders=blocked)
     db.put(run)
     targets = []
@@ -303,37 +303,55 @@ def link(git, reply):
 
 
 def publish_skip(db, git, run, text):
-    """Keep one skip notice per PR, so pushes add no noise. Only a newly removed project adds one."""
+    """Keep one skip notice per PR, so pushes add no noise. Only a newly removed project adds one.
+
+    Pushes can overlap, and GitHub applies their replies in any order. The row holds the text of the
+    latest push. Whoever wrote to GitHub last reads it again and corrects the notice.
+    """
     pr = run["notification_target"]["pr_number"]
     key = f"skip#{run['trigger_id']}#{git.repo}#{pr}"
-    shown = dict(pushed_at=run.get("pushed_at", 0), removed_folders=run.get("removed_folders", []))
-    while notice := db.get(key):
+    pushed, gone = run.get("pushed_at", 0), run.get("removed_folders", [])
+    while True:
+        notice = db.get(key) or {"pk": key, "sk": "meta"}
         later = notice.get("pushed_at", 0)
-        if shown["pushed_at"] < later or (shown["pushed_at"] == later and run.get("newer_head")):
+        # Two pushes can share one second. Then only the live head tells which one is older.
+        if pushed < later or ("pushed_at" in notice and pushed == later and newer_head(git, run)):
             return None  # The notice already covers a later push.
-        if set(shown["removed_folders"]) - set(notice.get("removed_folders", [])):
-            break  # GitHub tells nobody about an edit, and these resources need an owner.
+        # GitHub tells nobody about an edit, and a newly removed project can matter to its owner.
+        fresh = "comment_id" not in notice or set(gone) - set(notice.get("removed_folders", []))
+        # Save first, so a slower run for an older push finds this one.
+        notice.update(pushed_at=pushed, text=text, expire_ttl=int(time.time()) + 90 * 86400)
+        if not fresh:
+            notice.update(removed_folders=gone)
         try:
-            # Save first, so a slower run for an older push finds this one.
-            db.put(notice | shown)
+            db.put(notice)
+            break
         except Conflict:
             continue
+    number, url = notice.get("comment_id"), None
+    if not fresh:
         try:
-            git.edit(notice["comment_id"], text)
-            return None
+            git.edit(number, text)
         except Failure:
-            # Someone deleted the notice. Post it again.
+            fresh = True  # Someone deleted the notice. Post it again.
+    if fresh:
+        reply = git.comment(pr, text)
+        number, url = reply["id"], link(git, reply)
+        while True:
             notice = db.get(key)
-            break
-    reply = git.comment(pr, text)
-    notice = (notice or {"pk": key, "sk": "meta"}) | shown
-    notice.update(comment_id=reply["id"], expire_ttl=int(time.time()) + 90 * 86400)
-    try:
-        db.put(notice)
-    except Conflict:
-        # Another push posted its notice first. Later pushes edit that one.
-        pass
-    return link(git, reply)
+            # Overlapping pushes can each post one. Later pushes edit the last one.
+            notice.update(comment_id=max(number, notice.get("comment_id", 0)))
+            if notice["text"] == text:
+                notice.update(removed_folders=gone)
+            try:
+                db.put(notice)
+                break
+            except Conflict:
+                continue
+    while (latest := db.get(key)["text"]) != text:
+        git.edit(number, latest)
+        text = latest
+    return url
 
 
 def finish(db, git, run, failure=None):
@@ -405,6 +423,8 @@ def report_abort(db, git, run):
     """Show what is known of every folder. Siblings that finished keep their results."""
     rows = [db.get(run["pk"], folder_key(folder)) for folder in run.get("jobs", [])]
     url = None
+    if run["action"] in gates.PREVIEW.values():
+        advisory.annotate(db, git, run, rows)
     try:
         text = comments.summary(run, rows, git.settings)
         if len(text) >= COMMENT_LIMIT:

@@ -12,8 +12,8 @@ import yaml
 from ..results import Failure, require
 
 COMMENT_LIMIT = 60000
-FILE_LIMIT = 3000  # GitHub lists no more files of a pull request.
-FILE_PAGE = 50
+FILE_LIMIT = 3000
+COMPARE_LIMIT = 300  # GitHub names no more files in a comparison of two commits.
 
 
 class ClosedPullRequest(Failure):
@@ -22,6 +22,11 @@ class ClosedPullRequest(Failure):
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def object_id(value):
+    require(isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value), "Invalid commit")
+    return value
 
 
 def path(value):
@@ -214,6 +219,42 @@ class GitHub:
         source = (head["repo"]["full_name"], base["repo"]["full_name"], base["ref"], base["sha"])
         return head["sha"], source, pull["changed_files"]
 
+    def tree(self, sha):
+        """Map every file of one immutable tree to its mode, type and hash."""
+        data = self.request(f"git/trees/{object_id(sha)}?recursive=1", limit=2**24)
+        require(data["sha"] == sha and data["truncated"] is False, "Incomplete tree")
+        return {
+            entry["path"]: (entry["mode"], entry["type"], entry["sha"])
+            for entry in data["tree"]
+            if entry["type"] != "tree"
+        }
+
+    def pinned_diff(self, base, sha, total):
+        """Return (present, removed) paths between the merge base and the head, or fail.
+
+        Both commits are fixed. The file list of a PR follows its live head instead, so a push and a
+        push back while it is read can hide a file without a trace.
+        """
+        # Files come with their patch, so this answer can be much larger than others.
+        found = self.request(f"compare/{object_id(base)}...{object_id(sha)}?per_page=1", limit=2**24)
+        if total < COMPARE_LIMIT:
+            present, removed, names = set(), set(), set()
+            for entry in found["files"]:
+                names.add(entry["filename"])
+                (removed if entry["status"] == "removed" else present).add(entry["filename"])
+                if entry["status"] == "renamed":
+                    removed.add(entry["previous_filename"])
+            require(len(found["files"]) == len(names) == total, "Incomplete comparison")
+            return present, removed - present
+        # A comparison names no more files than that. Compare the two complete trees.
+        before = self.tree(found["merge_base_commit"]["commit"]["tree"]["sha"])
+        after = self.tree(self.request(f"git/commits/{sha}")["tree"]["sha"])
+        present = {name for name, entry in after.items() if before.get(name) != entry}
+        removed = before.keys() - after.keys()
+        # GitHub counts a rename once. Here it is two paths.
+        require(total <= len(present) + len(removed) <= 2 * total, "Another comparison")
+        return present, removed
+
     def changed_files(self, pr, sha):
         """Return (present, removed) paths of the whole PR diff at this head, or fail. Never return a part of it."""
         before = self.diff_range(pr)
@@ -223,18 +264,10 @@ class GitHub:
             type(total) is int and 0 <= total <= FILE_LIMIT,
             f"More than {FILE_LIMIT} files changed. Comment `pulumi plan` with the folders to preview",
         )
-        present, removed, names, count = set(), set(), set(), 0
-        for page in range(1, FILE_LIMIT // FILE_PAGE + 1):
-            # Entries carry their patch, so a page can be much larger than other answers.
-            entries = self.request(f"pulls/{pr}/files?per_page={FILE_PAGE}&page={page}", limit=2**24)
-            count += len(entries)
-            for entry in entries:
-                names.add(entry["filename"])
-                (removed if entry["status"] == "removed" else present).add(entry["filename"])
-                if entry["status"] == "renamed":
-                    removed.add(entry["previous_filename"])
-            if len(entries) < FILE_PAGE:
-                break
+        try:
+            found = self.pinned_diff(before[1][-1], sha, total)
+        except (Failure, ValueError, KeyError, TypeError):
+            found = None
         after = self.diff_range(pr)
         require(after[0] == sha, "Head moved")
         # The base can move under the same head and the same count.
@@ -243,13 +276,12 @@ class GitHub:
             "The pull request changed while GitHub listed its files. Comment `pulumi plan` with the "
             "folders to preview",
         )
-        # A name on two pages means that the list moved and another file is missing.
         require(
-            count == len(names) == total,
-            "GitHub returned an incomplete list of changed files. Comment `pulumi plan` with the folders "
-            "to preview",
+            found is not None,
+            "GitHub did not return a complete list of changed files. Comment `pulumi plan` with the "
+            "folders to preview",
         )
-        return present, removed - present
+        return found
 
     def file(self, sha, name):
         blob = self.request(f"contents/{name}?ref={sha}")

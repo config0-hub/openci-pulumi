@@ -312,15 +312,23 @@ Comment commands work either way.
 | Event | What happens |
 | --- | --- |
 | A project's `Pulumi.yaml`, `__main__.py` or `.openci_pulumi/config.yaml` changes | That folder is previewed. Several folders share one run and one result |
-| No registered project changes | One skip notice. Later pushes update that notice. A push that removes another project posts a new one, because GitHub tells nobody about an edit |
-| A project file is removed or moved away | The heading counts the removed projects. The result names them and does not preview any. Their stacks and resources stay |
-| More than 20 registered projects change or are removed, over 3,000 files change, or GitHub returns an incomplete list or one that changes while it is read | The run fails with a request to comment. It never previews part of the list |
+| No registered project changes | One skip notice. Later pushes update that notice. A push that removes another project posts a new one, because GitHub tells nobody about an edit. If pushes overlap, the notice ends with the result of the latest one |
+| A project file is removed or moved away | The heading counts the removed projects. The result names them and does not preview any. Nothing is destroyed. The notice speaks of its own commit, and a removal does not require a destroy |
+| More than 20 registered projects change or are removed | The run fails, and the heading says **not started**. The text below it counts the projects and names up to 20 removed ones |
+| Over 3,000 files change, GitHub does not return the complete list, or the PR changes while it is read | The run fails with a request to comment. It never previews part of the list |
 | A target is held by another run | The whole run is skipped, not queued. The reply names the folder and the command to repeat. Earlier previews of the other folders stay valid |
 | GitHub sends the same event again | No second run or result |
 | A push returns to an earlier commit | A new preview, even within the same second. The signed commits before and after the push tell them apart |
 | A newer push arrives | The older result says that it does not cover the new commit. If that older preview still runs, the new one is skipped as busy. Comment the command when it ends |
 
-The files are those of the whole PR, not only the latest push. Changes to shared
+The files are those of the whole PR, not only the latest push. The controller compares
+the head commit with its merge base by their hashes, so a push and a push back during
+the read cannot hide a project. GitHub names at most 300 files in a comparison. From
+300 files on, the controller compares the complete Git trees of both commits. It
+refuses a tree that GitHub truncates, which can happen in a very large repository.
+Comment the command there. These reads need only the registered contents permission.
+
+Changes to shared
 files or pipeline files select no project. Run `pulumi plan pipeline <name>` after
 such a change.
 
@@ -330,6 +338,10 @@ an older head are ignored with HTTP 200 and a reason. An unregistered sender get
 and no PR reply. This includes bots that are not operators. Only `opened` and
 `synchronize` start a preview. Reopening a PR, marking it ready for review or
 changing its base does not. Draft PRs are previewed like others.
+
+Each skip notice names its commit. If GitHub does not answer an edit in time and applies
+it later, an older notice can come back until the next push. Compare its commit with the
+PR head.
 
 GitHub does not resend a failed delivery by itself. Redeliver it from the webhook
 settings or comment `pulumi plan <folders>`. If one second holds the same push from
@@ -458,9 +470,11 @@ Commit `aaaaaaa`. Requested by ci-service.
   earlier applies and file links that are missing. A preview like this is marked failed
   and cannot authorize a change. Preview fewer folders in one command.
 * If one folder fails or the run is interrupted, the results of finished siblings
-  stay. The incomplete review still cannot authorize a change.
+  stay, with any warning about an earlier apply. The incomplete review still cannot authorize a change.
 * A folder that its registration or `.openci_pulumi/config.yaml` blocks is named with
-  the reason, also next to folders that can change. No command is suggested for it.
+  the reason, also next to folders that can change. No command is suggested for it. A
+  pipeline step needs the gates of every remaining folder. If one is closed, a request for
+  a later step names that gate instead of suggesting an earlier step.
 * The progress reply changes to a short note with a link once the run ends. If the
   outcome is uncertain it says **result unknown** and **Do not resubmit**, even when the
   result itself could not be posted.
@@ -477,6 +491,10 @@ It also appears on a preview without changes. The notice gives the PR, who opene
 and when it applied. The prompt checks GitHub again. If the lookup fails, the notice
 says that the merge status is unknown. It never blocks or locks anything. Applies from
 before the upgrade are found while their run records exist.
+
+If the record of an earlier apply cannot be read, the preview, the prompt and the console
+say that the **earlier applies could not be read**. The gates and the confirmation work as
+usual. An apply that changes nothing keeps the reference, so a later preview can find it.
 
 | How an apply ended | What the notice names afterwards |
 | --- | --- |
@@ -549,13 +567,16 @@ Use consistent reads for the actual run and folder rows.
   carry `skipped`, `removed_folders` and, like any PR run, `newer_head` or
   `busy_folder`. In a run with `confirm`, `actor` sent the confirmation. It was accepted
   only if the run also has `source_run_id`. `requested_by` names the requester if known.
-  A plan can carry `blocked_folders`, whose repository config refuses the change.
+  A plan, apply or destroy can carry `blocked_folders`, whose repository config refuses
+  the change.
   A previewed folder can carry `unmerged_apply` with the PR number, state, author,
   apply time, check time and `complete`. If `complete` is false, that apply did not report
-  success, and `earlier` lists the older PRs in the same form. Stack rows keep
+  success, and `earlier` lists the older PRs in the same form. `apply_history_unknown` says
+  that an earlier apply could not be read. Stack rows keep
   `last_apply` after the run expires. `prior_apply` holds its previous value while an
-  apply runs or its outcome is uncertain. The `skip#<trigger_id>#<repo>#<pr>/meta` row
-  holds the skip notice's comment ID, push time and removed folders.
+  apply runs or its outcome is uncertain. Either can hold `unread_run_id`, the run of an
+  earlier apply that could not be read yet. The `skip#<trigger_id>#<repo>#<pr>/meta` row
+  holds the skip notice's comment ID, text, push time and removed folders for 90 days.
 * API acceptance writes the key reservation and run metadata together. The
   original deterministic request key now holds `api_run_id`. Earlier runs at
   that key remain replayable until expiry. Use the returned run ID for lookups.

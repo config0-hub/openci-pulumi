@@ -177,18 +177,23 @@ def plural(count, word):
 
 
 def removed(names):
-    """Warn about projects that this PR removes. Name a limited number and count all of them."""
+    """Warn about projects that this PR removes. Name a limited number and count all of them.
+
+    A later commit can bring a project back. So speak of this commit, and never ask for a destroy.
+    """
     if not names:
         return ""
     if len(names) == 1:
         return (
-            f"⚠️ `{names[0]}` was not previewed because this pull request removes its project files. "
-            "Its stack and resources still exist. Destroy them from a commit that still has the project."
+            f"⚠️ `{names[0]}` was not previewed because this pull request removes its project files as of "
+            "this commit. Nothing was destroyed. Any stack and resources it has still exist, and the removal does not require a "
+            "destroy. Only if you no longer want them, destroy them from a commit that still has the project."
         )
     lines = [
         f"⚠️ **{len(names)} projects were not previewed** because this pull request removes their "
-        "project files. Their stacks and resources still exist. Destroy them from a commit that still "
-        "has the projects.",
+        "project files as of this commit. Nothing was destroyed. Any stacks and resources they have still exist, and the removal does "
+        "not require a destroy. Only if you no longer want them, destroy them from a commit that still has "
+        "the projects.",
         "",
         *(f"- `{name}` was not previewed" for name in names[:REMOVED_LIMIT]),
     ]
@@ -323,7 +328,18 @@ def unmerged(repo, action, rows, room=None):
     return "\n".join(f"> {line}".rstrip() for line in lines)
 
 
-def guidance(run, rows):
+def unread(rows):
+    """Say where the history is missing, so that a missing warning does not look like a clean answer."""
+    names = [f"`{row['folder']}`" for row in rows if row.get("apply_history_unknown")]
+    if not names:
+        return ""
+    return (
+        f"⚠️ The earlier applies to {', '.join(names)} could not be read. Another pull request that is "
+        "not merged may have applied here. A new preview checks again. This notice blocks nothing."
+    )
+
+
+def guidance(run, rows, settings=None):
     action = run["action"]
     reasons = {run.get("reason"), *(row.get("reason") for row in rows)}
     checkpoint = run.get("checkpoint") or {}
@@ -393,6 +409,9 @@ def guidance(run, rows):
         if "Replan after current checkpoints" in reasons:
             return advice
         if checkpoint.get("step_index", 1) > 1:
+            # Any closed gate of the pipeline also refuses its first step.
+            if closed_gates := gates_closed(run, run.get("selection", []), settings)[1]:
+                return f"{advice} {closed_gates}"
             first = request_command(action, dict(checkpoint, step_index=1))
             advice += f" If earlier checkpoints are missing or invalid, restart with `{first}`."
         return advice
@@ -417,25 +436,20 @@ def again(run, selection):
     return read_command(run["action"], selection)
 
 
-def closed(run, rows, settings):
-    """Name folders whose registration refuses the change that a preview would lead to."""
-    verb = "apply" if run["action"] == "plan" else "destroy"
-    if settings is None:
-        return []
-    return [
-        row["folder"]
-        for row in rows
-        if settings.get("enable_apply") is not True
-        or settings["targets"].get(row["folder"], {}).get(verb) is not True
-    ]
-
-
-def gates_closed(run, rows, settings):
+def gates_closed(run, folders, settings):
     """Return the folders that no apply or destroy can follow, and one reason per closed gate."""
-    verb = "apply" if run["action"] == "plan" else "destroy"
-    refused = closed(run, rows, settings)
-    # Prepare read this gate from the repository at the previewed commit.
-    blocked = [row["folder"] for row in rows if row["folder"] in run.get("blocked_folders", [])]
+    verb = "apply" if run["action"] in ("plan", "apply") else "destroy"
+    refused = [
+        name
+        for name in folders
+        if settings is not None
+        and (
+            settings.get("enable_apply") is not True
+            or settings["targets"].get(name, {}).get(verb) is not True
+        )
+    ]
+    # Prepare read this gate from the repository at the commit of this run.
+    blocked = [name for name in folders if name in run.get("blocked_folders", [])]
     reasons = []
     if refused:
         names = ", ".join(f"`{name}`" for name in refused)
@@ -458,7 +472,7 @@ def next_step(run, rows, settings):
         if run.get("newer_head"):
             return f"Run `{plan_command(action, run)}` to review the new commit."
         text = f"Review the pinned Python and this preview against recorded state. {PREVIEW_LIMIT[verb]}"
-        stopped, reasons = gates_closed(run, rows, settings)
+        stopped, reasons = gates_closed(run, [row["folder"] for row in rows], settings)
         if stopped:
             text += " " + reasons
         if stopped and (pipeline or len(stopped) == len(rows)):
@@ -601,6 +615,8 @@ def report(run, rows, settings=None, rooms=None):
         )
     if warning := unmerged(run["repo_name"], action, rows, notices):
         parts.append(warning)
+    if warning := unread(rows):
+        parts.append(warning)
     if compact:
         parts.extend(omitted(rows, deletions))
     else:
@@ -633,9 +649,9 @@ def report(run, rows, settings=None, rooms=None):
                 "Completed folders keep their results above, but an incomplete review cannot "
                 "authorize a change. Every selected folder must succeed."
             )
-            if reasons := gates_closed(run, rows, settings)[1]:
+            if reasons := gates_closed(run, [row["folder"] for row in rows], settings)[1]:
                 parts.append(reasons)
-        advice = guidance(run, rows)
+        advice = guidance(run, rows, settings)
     else:
         advice = next_step(run, rows, settings) if not run.get("skipped") else ""
     if advice:
@@ -659,19 +675,19 @@ def accepted(run):
     return text
 
 
-def settled(run, url, rows=()):
+def settled(run, url, rows=(), settings=None):
     """Replace the progress text once the run is over. Never call an uncertain run finished."""
     action, status = run["action"], run["status"]
     label = "plan --destroy" if action == "plan_destroy" else action
     advice = ""
     if status == "infrastructure_error":
-        advice = guidance(run, rows)
+        advice = guidance(run, rows, settings)
         label += " result unknown" if "Do not resubmit" in advice else " failed"
     elif status == "failed" and not url:
         label += " failed"
         if action in GRACE and confirmed(run):
             partial = "Check for partial changes and reconcile state before a new preview."
-            advice = guidance(run, rows) if rows else partial
+            advice = guidance(run, rows, settings) if rows else partial
         elif action in PREVIEW.values():
             advice = f"This preview cannot authorize a change. To repeat it, run `{again(run, run)}`."
     else:
@@ -724,6 +740,8 @@ def prompt(run, intent, selected):
         )
     parts.append(f"Native preview totals including bookkeeping · {native}.")
     if warning := unmerged(run["repo_name"], action, [selected], DESTRUCTIVE_LIMIT):
+        parts.append(warning)
+    if warning := unread([selected]):
         parts.append(warning)
     parts.append(
         f"{PREVIEW_LIMIT[action]} Confirm within ten minutes with `pulumi {action} confirm {intent['token']}`"

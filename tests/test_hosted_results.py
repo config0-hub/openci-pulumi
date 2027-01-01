@@ -436,7 +436,7 @@ def test_removed_projects_are_counted_and_not_called_unchanged(host, count):
     noun = "project" if count == 1 else "projects"
     assert head(text) == f"## ⚠️ Pulumi preview skipped: {count} registered {noun} removed"
     assert "no registered project changed" not in text and "pulumi plan" not in text
-    assert "still exist" in text and "Destroy them from a commit" in text
+    assert "still exist" in text and "does not require a destroy" in text
     assert text.count("` was not previewed") == count
 
 

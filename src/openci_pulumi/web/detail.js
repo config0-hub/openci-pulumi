@@ -22,6 +22,7 @@ function unmergedBanner(r){
       unchanged?'These previews show no changes now. A later update from this branch can still remove or revert what the other PR applied.':
       'If this branch lacks those changes, an update can remove or revert them. Merge what should stay, update this branch and preview again.'} This notice blocks nothing.</p></div></div>`
 }
+const unreadHistory=r=>r.folders.filter(f=>f.apply_history_unknown).map(f=>f.name)
 const removedLabel=r=>`${r.removed_count} registered project${r.removed_count===1?'':'s'} removed`
 function notices(r){
   const list=[]
@@ -29,8 +30,10 @@ function notices(r){
   if(r.skipped&&!r.removed_folders)list.push(['info','No registered project changed','Nothing ran. A push previews a folder only when its Pulumi.yaml, __main__.py or .openci_pulumi/config.yaml changes.'])
   if(r.removed_folders){
     const more=r.removed_count-r.removed_folders.length
-    list.push(['triangle-alert',removedLabel(r),`${r.skipped?'Nothing ran. No other registered project changed. ':''}Not previewed: ${r.removed_folders.map(name=>`<code>${esc(name)}</code>`).join(', ')}${more?` and ${more} more`:''}. Their stacks and resources still exist. Destroy them from a commit that still has the project.`])
+    list.push(['triangle-alert',removedLabel(r),`${r.skipped?'Nothing ran. No other registered project changed. ':''}Not previewed: ${r.removed_folders.map(name=>`<code>${esc(name)}</code>`).join(', ')}${more?` and ${more} more`:''}. Nothing was destroyed. Any stacks and resources they have still exist, and the removal does not require a destroy. Only if you no longer want them, destroy them from a commit that still has the project.`])
   }
+  const unread=unreadHistory(r)
+  if(unread.length)list.push(['triangle-alert','Earlier applies could not be read',`Another PR that is not merged may have applied to ${unread.map(name=>`<code>${esc(name)}</code>`).join(', ')}. A new preview checks again. This notice blocks nothing.`])
   return list.map(([icon,title,text])=>`<div class="banner ${icon==='triangle-alert'?'warn':'neutral'}">${ico(icon,20)}<div><h2>${title}</h2><p>${text}</p></div></div>`).join('')
 }
 function newerLinks(r){
@@ -64,6 +67,7 @@ function detail(r){
     historical?'Historical check':'',r.finding,r.key!==r.id?'Folder: '+r.execution:'','Run: '+r.status,
     ...people(r).filter(([,who])=>who).map(pair=>pair.join(' ')),
     ...earlierApplies(r).map(({name,a})=>(a.complete?'Unmerged apply':'Possible unmerged apply')+' from PR #'+a.pr_number+' in '+name),
+    ...unreadHistory(r).map(name=>'Earlier applies could not be read in '+name),
     r.newer_head?'Older commit. The PR moved to '+r.newer_head:'',r.skipped?'Skipped. '+(r.removed_folders?'Nothing ran':'No registered project changed'):'',r.removed_folders?removedLabel(r)+', not previewed':'',
     ...r.risks,r.expired?'Preview expired':'',warning,warning?guidance:'',r.sha,r.id].filter(Boolean).join('\n')
   $('#content').innerHTML=`<article class="frame detail">

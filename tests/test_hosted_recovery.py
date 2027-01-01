@@ -5,8 +5,9 @@ import json
 import pytest
 from botocore.exceptions import ClientError
 
+from openci_pulumi.console import snapshot
 from openci_pulumi.hosted import github
-from openci_pulumi.hosted.advisory import unmerged
+from openci_pulumi.hosted.advisory import findings
 from openci_pulumi.hosted.registry import Registry, folder_key
 from openci_pulumi.results import MARKER, Failure
 from tests.hosted_harness import FOLDER, IDENTITY, OTHER
@@ -32,7 +33,7 @@ def stack(host):
 
 
 def seen_by(host, number):
-    found = unmerged(host.db, github.GitHub(host.settings), number, stack(host))
+    found = findings(host.db, github.GitHub(host.settings), number, stack(host)).get("unmerged_apply")
     return [(f["pr_number"], f["complete"]) for f in [found, *found.get("earlier", [])]] if found else []
 
 
@@ -148,20 +149,100 @@ def test_first_apply_without_changes_claims_nothing(host):
     assert stack(host)["mutation_run_id"] == run["run_id"] and seen_by(host, 9) == []
 
 
-def test_unreadable_history_never_blocks_dispatch(host, monkeypatch):
+UNREAD = f"The earlier applies to `{FOLDER}` could not be read"
+
+
+@pytest.fixture
+def unreadable(host, monkeypatch):
+    """Refuse every read of the run that an older target row names, until told to stop."""
     older_row(host)
-    command = request_apply(host)
     previous = "run#" + stack(host)["mutation_run_id"]
     get = Registry.get
 
     def refuse(db, pk, sk="meta"):
         if pk == previous:
-            raise ClientError({"Error": {"Code": "ThrottlingException"}}, "GetItem")
+            raise ClientError(
+                {"Error": {"Code": "ThrottlingException", "Message": "private-value"}}, "GetItem"
+            )
         return get(db, pk, sk)
 
-    monkeypatch.setattr(Registry, "get", refuse)
+    def switch(off):
+        monkeypatch.setattr(Registry, "get", refuse if off else get)
+
+    switch(True)
+    return switch
+
+
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+def test_unreadable_history_is_named_and_blocks_nothing(host, unreadable, action):
+    host.run(f"pulumi {'plan --destroy' if action == 'destroy' else 'plan'} {FOLDER}")
+    assert UNREAD in host.comments[-1] and "PR #5" not in host.comments[-1]
+    assert host.row["apply_history_unknown"] is True and "unmerged_apply" not in host.row
+    view = snapshot(host.db.table, "demo")["runs"][0]["folders"][0]
+    assert view["apply_history_unknown"] is True
+    host.run(f"pulumi {action} {FOLDER}")
+    assert UNREAD in host.comments[-1]
+    host.run(f"pulumi {action} confirm {host.token()}")
+    assert host.mutations[-1] == (IDENTITY, action)
+    assert "private-value" not in str([host.comments, host.edits, host.db.table.scan()])
+
+
+def test_unreadable_history_relaxes_no_gate(host, unreadable):
+    host.run("pulumi plan " + FOLDER)
+    host.approved = False
+    host.run("pulumi apply " + FOLDER, "failed")
+    assert "approval required" in host.comments[-1]
+    host.approved = True
+    host.run("pulumi apply " + FOLDER)
+    command = "pulumi apply confirm " + host.token()
     host.run(command)
+    host.run(command, "failed")
     assert len(host.mutations) == 2
+
+
+def test_prompt_reads_the_history_again(host, unreadable):
+    host.run("pulumi plan " + FOLDER)
+    unreadable(False)
+    host.run("pulumi apply " + FOLDER)
+    assert UNREAD not in host.comments[-1] and "[PR #5]" in host.comments[-1]
+
+
+@pytest.mark.parametrize("case", [dict(changes={"same": 2}), dict(error="state changed")])
+def test_unread_history_survives_an_apply_that_changed_nothing(host, unreadable, case):
+    source = stack(host)["mutation_run_id"]
+    command = request_apply(host)
+    answer(host, **case)
+    host.run(command, "succeeded" if "changes" in case else "failed")
+    target = stack(host)
+    assert target["last_apply"] == {"unread_run_id": source}
+    # Checkpoint credit never comes from the saved source.
+    assert target.get("mutation_run_id") == (host.run_id if "changes" in case else None)
+    unreadable(False)
+    assert seen_by(host, 7) == [(5, True)]
+
+
+def test_unread_history_stays_behind_a_partial_apply_only(host, unreadable):
+    for error, expected in [("access denied", [(7, False), (5, True)]), (None, [(7, True)])]:
+        command = request_apply(host)
+        execute = host.execute
+        if error:
+            answer(host, error=error)
+        host.run(command, "failed" if error else "succeeded")
+        host.execute = execute
+        unreadable(False)
+        assert seen_by(host, 9) == expected
+        unreadable(True)
+        host.now += 2
+
+
+def test_expired_history_claims_nothing(host, unreadable):
+    command = request_apply(host)
+    answer(host, changes={"same": 2})
+    host.run(command)
+    unreadable(False)
+    source = stack(host)["last_apply"]["unread_run_id"]
+    host.db.table.delete_item(Key={"pk": "run#" + source, "sk": "meta"})
+    assert findings(host.db, github.GitHub(host.settings), 9, stack(host)) == {}
 
 
 @pytest.mark.parametrize("sent", [True, False])
@@ -288,6 +369,33 @@ def test_abort_keeps_the_finished_sibling_and_the_recovery_advice(host, monkeypa
         assert f"The registration does not allow apply for `{FOLDER}`." in host.comments[-1]
 
 
+@pytest.mark.parametrize("posted", [True, False])
+def test_abort_keeps_the_earlier_apply_of_a_finished_sibling(host, monkeypatch, posted):
+    prior(host, 5)
+    host.run_id = host.accept(host.hook("pulumi plan pipeline demo"))["run_id"]
+    host.step("prepare")
+    for folder in (FOLDER, OTHER):
+        host.step("submit", folder=folder)
+    host.engine(host.requests[0])
+    host.step("poll", folder=FOLDER)
+    if not posted:
+
+        def refuse(*args):
+            raise Failure("private-value")
+
+        monkeypatch.setattr(github.GitHub, "comment", refuse)
+    host.step("abort")
+    done, lost = snapshot(host.db.table, "demo")["runs"][0]["folders"]
+    assert done["unmerged_apply"]["pr_number"] == 5 and done["outcome"] == "previewed"
+    assert lost["uncertain"] and "unmerged_apply" not in lost
+    assert "owner" not in stack(host) and "owner" in host.db.get("stack#" + OTHER_IDENTITY)
+    assert "Do not resubmit" in host.edits[1]
+    if posted:
+        text = host.comments[-1]
+        assert "[PR #5]" in text and "Do not resubmit" in text
+        assert f"**`{FOLDER}`** 1 to update" in text and f"**`{OTHER}`** result unknown" in text
+
+
 @pytest.mark.parametrize("key", ["repo", "trigger_id"])
 @pytest.mark.parametrize("phase", ["finish", "abort"])
 def test_changed_registration_never_edits_a_comment(host, key, phase):
@@ -318,3 +426,36 @@ def test_open_gates_and_other_reads_record_no_blocked_folder(host):
     assert "blocked_folders" not in host.run("pulumi plan " + FOLDER)
     host.overrides[FOLDER + "/.openci_pulumi/config.yaml"] = "{}"
     assert "blocked_folders" not in host.run("pulumi drift " + FOLDER)
+
+
+@pytest.mark.parametrize("gate", ["registration", "repository"])
+@pytest.mark.parametrize("blocked", [FOLDER, OTHER])
+@pytest.mark.parametrize("plan,action", [("plan", "apply"), ("plan --destroy", "destroy")])
+@pytest.mark.parametrize("previewed", [True, False])
+def test_refused_first_step_is_never_suggested(host, gate, blocked, plan, action, previewed):
+    """Step 1 needs the gates of the whole pipeline, so either closed folder refuses it."""
+    if gate == "registration":
+        host.settings["targets"][blocked][action] = False
+    else:
+        host.overrides[blocked + "/.openci_pulumi/config.yaml"] = "{}"
+    if previewed:
+        host.run(f"pulumi {plan} pipeline demo")
+    run = host.run(f"pulumi {action} pipeline demo step 2", "failed")
+    text = host.comments[-1]
+    assert f"pulumi {action} pipeline demo" not in text and f"`{blocked}`" in text
+    assert ("registration" in text or "registered target" in text) is (gate == "registration")
+    assert (f"`{action}.allow`" in text) is (gate == "repository")
+    assert run["reason"].startswith("Step 1 needs" if previewed else "Missing plan")
+    host.run(f"pulumi {action} pipeline demo step 1", "failed")
+    assert not host.mutations
+
+
+@pytest.mark.parametrize("plan,action", [("plan", "apply"), ("plan --destroy", "destroy")])
+def test_open_first_step_is_still_suggested(host, plan, action):
+    host.run(f"pulumi {action} pipeline demo step 2", "failed")
+    assert f"restart with `pulumi {action} pipeline demo step 1`" in host.comments[-1]
+    host.run(f"pulumi {plan} pipeline demo")
+    host.run(f"pulumi {action} pipeline demo step 2", "failed")
+    assert f"requesting `pulumi {action} pipeline demo step 1`" in host.comments[-1]
+    host.run(f"pulumi {action} pipeline demo step 1")
+    assert host.token()
