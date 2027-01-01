@@ -46,7 +46,7 @@ function leaf(r){
         <div class="meta">
           <strong>${r.verb}</strong>${automatic(r)}${r.stack?`<span>Stack ${esc(r.stack)}</span>`:''}<span>${sourceLink(r)}</span>
           <span class="mono" title="${r.sha}">${ico('git-commit-horizontal',14)}${r.sha.slice(0,7)}</span>
-          <time title="${runDate(r)}">${ago(r.time)}</time>
+          <time title="${runDate(r)}">${ago(r.time)}</time>${mutation(r)?`<span>${whoLabel(r)}</span>`:''}
         </div>
       </div>
       <div class="out">${result(r)}</div>

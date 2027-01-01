@@ -54,6 +54,7 @@ function mast(){
 }
 // Requests only ask for a confirmation. They start nothing.
 const mutation=r=>['apply','destroy'].includes(r.action)&&!r.intent
+const whoLabel=r=>people(r).filter(([,name])=>name).map(([label,name])=>label+' '+esc(name)).join('. ')
 const filters={
  runs:[['all','All runs',()=>true],['attention','Needs attention',r=>r.attention],['risk','Risky plans',r=>r.risk],['mutations','Applies and destroys',mutation],['failed','Failed',r=>r.failed],['busy','In progress',r=>r.running]],
  drift:[['all','All targets',()=>true],...['Drifted','Unknown','Clean'].map(key=>[key.toLowerCase(),key,r=>r.finding===key])]
@@ -227,7 +228,7 @@ function runLink(r,label){
 function row(r){
   const drift=isDrift()
   const anchor=label=>runLink(r,label)
-  const who=mutation(r)?`<small class="who">${people(r).filter(([,name])=>name).map(([label,name])=>label+' '+esc(name)).join('. ')}</small>`:''
+  const who=mutation(r)?`<small>${whoLabel(r)}</small>`:''
   const target=`<td class="target"><strong>${drift?anchor(esc(r.target)):esc(r.target)}</strong><small>${esc(r.repo)}${stackLabel(r)}</small>${who}</td>`
   const run=`<td class="run"><div>${rowIcon(r)}<div>${anchor(r.verb)}<small class="mono">${r.id.slice(0,8)}</small>${automatic(r)}</div></div></td>`
   const exec=`<td class="exec">${status(r.execution)}</td>`

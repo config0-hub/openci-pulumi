@@ -49,8 +49,11 @@ async function check(browser,mobile){
   if(process.argv[3]==='people'){
     const [request,good,replay]=process.argv.slice(4)
     await page.goto(base)
-    await click('[data-layout=list]')
     await click('[data-group=mutations]')
+    assert.equal(await loc('.leaf').count(),2)
+    assert.match(await loc('.leaf[data-key="'+good+'"]').innerText(),/Requested by ci-service\. Confirmed by ci-service/)
+    await shot('applies-map')
+    await click('[data-layout=list]')
     assert.deepEqual(await loc('tbody tr').evaluateAll(rows=>rows.map(r=>r.dataset.key)),[replay,good])
     assert.match(await loc('[data-key="'+good+'"]').innerText(),/Requested by ci-service\. Confirmed by ci-service[\s\S]*Completed/)
     assert.match(await loc('[data-key="'+replay+'"]').innerText(),/Confirmation attempted by second-operator[\s\S]*Failed/)
