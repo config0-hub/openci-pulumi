@@ -83,7 +83,8 @@ check it first. The fenced confirmation JSON and the line
 
 The result of an apply or destroy now appears in the comment that asked for the
 confirmation. GitHub sends no notification and no `created` event for that edit. A script
-that waits for a new comment must read the registry or the edited comment instead.
+that waits for a new comment must read the registry or the edited comment instead. While a change
+waits, its comment says **confirmed** and names the UTC time before which nothing starts.
 
 [Automatic previews](HOSTED.md#automatic-previews) stay off after an upgrade. To use
 them, set `"auto_plan": true` in the registration secret and add **Pull requests**
